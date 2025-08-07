@@ -1,0 +1,2896 @@
+<?php
+
+namespace App\Repositories;
+
+use App\Models\Campaign;
+use App\Models\SpendingWebMaster;
+use App\Models\SpendingWebMaster as Model;
+use App\Models\WebMaster;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+
+class SpendingWebMasterRepository extends CoreRepository
+{
+    private const INCOME_PERCENTAGE = 0.15;
+
+    protected function getModelClass()
+    {
+        return Model::class;
+    }
+
+    public function getIndexWebMaster($request)
+    {
+        $perPage = !empty($request->per_page) ? $request->per_page : 10;
+
+        $user = Auth::user();
+
+        $webMasterID = $request->input('web_master_id');
+
+        if ($user->is_team_lead && isset($webMasterID)) {
+            $userId = $webMasterID;
+        } else {
+            $userId = $user->id;
+        }
+
+        return SpendingWebMaster::with([
+            'campaign:id,name',
+            'payment_model:id,name',
+            'funnel:id,name',
+            'placement:id,name',
+            'service:id,name'
+        ])
+            ->where('user_id', $userId)
+            ->indexFilter($request)
+            ->orderBy('date', 'DESC')
+            ->orderBy('id', 'DESC')
+            ->paginate($perPage);
+    }
+
+    public function getIndexForFinancier($request)
+    {
+        $perPage = !empty($request->per_page) ? $request->per_page : 10;
+
+        return SpendingWebMaster::with([
+            'campaign:id,name',
+            'payment_model:id,name',
+            'placement:id,name',
+            'funnel' => function ($query) {
+                $query->select(['id', 'name'])->withTrashed();
+            },
+            'web_master' => function ($query) {
+                $query->select(['id', 'name'])->withTrashed();
+            },
+        ])
+            ->indexFilter($request)
+            ->orderBy('date', 'DESC')
+            ->orderBy('id', 'DESC')
+            ->paginate($perPage);
+    }
+
+    function spendingWebMasterScope($query, $request, $userId)
+    {
+        $campaignID = $request->input('campaign_ids');
+        $placementID = $request->input('placement_id');
+        $paymentModelID = $request->input('payment_model_id');
+        $funnelID = $request->input('funnel_id');
+
+        $startDate = $request->input('date_start_registration');
+        $endDate = $request->input('date_end_registration');
+
+        $query->where('leads.user_id', $userId)
+            ->where('leads.campaign_id', $campaignID)
+            ->whereDate('leads.created_at', '>=', $startDate)
+            ->whereDate('leads.created_at', '<=', $endDate)
+            ->join('offers', 'leads.offer_id', '=', 'offers.id')
+            ->when($funnelID, function ($query, $funnelID) {
+                return $query->where('funnel_id', $funnelID);
+            })
+            ->when($placementID, function ($query, $placementID) {
+                return $query->where('leads.placement_id', $placementID);
+            })
+            ->when($paymentModelID, function ($query, $paymentModelID) {
+                return $query->where('offers.offer_payment_model_id', $paymentModelID);
+            });
+
+        return $query;
+    }
+
+    public function transformFormIndex(Request $request)
+    {
+        $user = Auth::user();
+
+        $webMasterID = $request->input('web_master_id');
+
+        if ($user->is_team_lead && isset($webMasterID)) {
+            $userId = $webMasterID;
+        } else {
+            $userId = $user->id;
+        }
+
+        $campaignID = $request->input('campaign_ids');
+        $placementID = $request->input('placement_id');
+        $paymentModelID = $request->input('payment_model_id');
+        $isShowDomains = $request->input('is_show_domains');
+
+        $campaign = Campaign::find($campaignID);
+
+        $startDate = $request->input('date_start_registration');
+        $endDate = $request->input('date_end_registration');
+
+        $startDateTime = $startDate . ' 00:00:01';
+        $endDateTime = $endDate . ' 23:59:59';
+
+        $leads = DB::table('leads');
+        $leads = $this->spendingWebMasterScope($leads, $request, $userId);
+
+        $spendingWebMastersData = DB::table('spending_web_masters')
+            ->select('date as date_item',
+                DB::raw('SUM(spend) as spend'),
+                DB::raw('SUM(spend_throw) as spend_throw'),
+                DB::raw('SUM(spend_material) as spend_material'),
+            )
+            ->where('user_id', $userId)
+            ->where('campaign_id', $campaignID)
+            ->when($placementID, function ($query, $placementID) {
+                return $query->where('placement_id', $placementID);
+            })
+            ->when($paymentModelID, function ($query, $paymentModelID) {
+                return $query->where('payment_model_id', $paymentModelID);
+            })
+            ->whereBetween('date', [$startDate, $endDate])
+            ->groupBy('date_item')
+            ->orderBy('date', 'DESC')
+            ->get();
+
+        $wallesterAd = DB::table('payments')
+            ->selectRaw('SUM(amount) as wallester_ad')
+            ->selectRaw('date(date) as date_item')
+            ->where('payment_service_id', 3)
+            ->where('payment_type_id', 1)
+            ->whereIn('payment_status_id', [1, 2])
+            ->when($paymentModelID, function ($query, $paymentModelID) {
+                return $query->where('payment_model_id', $paymentModelID);
+            })
+            ->where('user_id', $userId)
+            ->where('campaign_id', $campaignID)
+            ->when($placementID, function ($query, $placementID) {
+                return $query->where('placement_id', $placementID);
+            })
+            ->whereBetween('date', [$startDateTime, $endDateTime])
+            ->groupBy('date_item')
+            ->orderBy('date_item', 'DESC')
+            ->get();
+
+        $wallesterRefundData = DB::table('payments')
+            ->selectRaw('SUM(amount) as wallester_refund')
+            ->selectRaw('date(date) as date_item')
+            ->where('payment_service_id', 3)
+            ->where('payment_type_id', 2)
+            ->whereIn('payment_status_id', [1, 2])
+            ->when($paymentModelID, function ($query, $paymentModelID) {
+                return $query->where('payment_model_id', $paymentModelID);
+            })
+            ->where('user_id', $userId)
+            ->where('campaign_id', $campaignID)
+            ->when($placementID, function ($query, $placementID) {
+                return $query->where('placement_id', $placementID);
+            })
+            ->whereBetween('date', [$startDateTime, $endDateTime])
+            ->groupBy('date_item')
+            ->orderBy('date_item', 'DESC')
+            ->get();
+
+        $wallesterFeeData = DB::table('payments')
+            ->selectRaw('SUM(amount) as wallester_fee')
+            ->selectRaw('date(date) as date_item')
+            ->where('payment_service_id', 3)
+            ->where('payment_type_id', 3)
+            ->whereIn('payment_status_id', [1, 2])
+            ->when($paymentModelID, function ($query, $paymentModelID) {
+                return $query->where('payment_model_id', $paymentModelID);
+            })
+            ->where('user_id', $userId)
+            ->where('campaign_id', $campaignID)
+            ->when($placementID, function ($query, $placementID) {
+                return $query->where('placement_id', $placementID);
+            })
+            ->whereBetween('date', [$startDateTime, $endDateTime])
+            ->groupBy('date_item')
+            ->orderBy('date_item', 'DESC')
+            ->get();
+
+        $brocardAd = DB::table('payments')
+            ->selectRaw('SUM(amount) as brocard_ad')
+            ->selectRaw('date(date) as date_item')
+            ->where('payment_service_id', 1)
+            ->where('payment_type_id', 1)
+            ->whereIn('payment_status_id', [1, 2])
+            ->when($paymentModelID, function ($query, $paymentModelID) {
+                return $query->where('payment_model_id', $paymentModelID);
+            })
+            ->where('user_id', $userId)
+            ->where('campaign_id', $campaignID)
+            ->when($placementID, function ($query, $placementID) {
+                return $query->where('placement_id', $placementID);
+            })
+            ->whereBetween('date', [$startDateTime, $endDateTime])
+            ->groupBy('date_item')
+            ->orderBy('date_item', 'DESC')
+            ->get();
+
+        $brocardRefundData = DB::table('payments')
+            ->selectRaw('SUM(amount) as brocard_refund')
+            ->selectRaw('date(date) as date_item')
+            ->where('payment_service_id', 1)
+            ->where('payment_type_id', 2)
+            ->whereIn('payment_status_id', [1, 2])
+            ->when($paymentModelID, function ($query, $paymentModelID) {
+                return $query->where('payment_model_id', $paymentModelID);
+            })
+            ->where('user_id', $userId)
+            ->where('campaign_id', $campaignID)
+            ->when($placementID, function ($query, $placementID) {
+                return $query->where('placement_id', $placementID);
+            })
+            ->whereBetween('date', [$startDateTime, $endDateTime])
+            ->groupBy('date_item')
+            ->orderBy('date_item', 'DESC')
+            ->get();
+
+        $brocardFeeData = DB::table('payments')
+            ->selectRaw('SUM(amount) as brocard_fee')
+            ->selectRaw('date(date) as date_item')
+            ->where('payment_service_id', 1)
+            ->where('payment_type_id', 3)
+            ->whereIn('payment_status_id', [1, 2])
+            ->when($paymentModelID, function ($query, $paymentModelID) {
+                return $query->where('payment_model_id', $paymentModelID);
+            })
+            ->where('user_id', $userId)
+            ->where('campaign_id', $campaignID)
+            ->when($placementID, function ($query, $placementID) {
+                return $query->where('placement_id', $placementID);
+            })
+            ->whereBetween('date', [$startDateTime, $endDateTime])
+            ->groupBy('date_item')
+            ->orderBy('date_item', 'DESC')
+            ->get();
+
+        $leadsData = $leads->selectRaw('SUM(lead_statuses.lead_status_type_id = 1) AS leads_count')
+            ->selectRaw('date(leads.created_at) AS date_item')
+            ->selectRaw('SUM(leads.is_deposit = 1) AS ftd')
+            ->join('lead_statuses', 'leads.status_id', '=', 'lead_statuses.id')
+            ->groupBy('date_item')
+            ->orderBy('date_item', 'DESC')
+            ->get();
+
+        $agentAccountSpends = DB::table('agent_account_spends')
+            ->join('agent_accounts', 'agent_account_spends.account_id', '=', 'agent_accounts.id')
+            ->selectRaw('SUM(agent_account_spends.amount_with_fee) as agent_spend,
+                date(agent_account_spends.date) as date_item')
+            ->where('agent_account_spends.user_id', $userId)
+            ->when($campaignID, function ($query, $campaignID) {
+                return $query->where('agent_account_spends.campaign_id', $campaignID);
+            })
+            ->when($placementID, function ($query, $placementID) {
+                return $query->where('agent_accounts.placement_id', $placementID);
+            })
+            ->when($paymentModelID, function ($query, $paymentModelID) {
+                return $query->where('agent_accounts.payment_model_id', $paymentModelID);
+            })
+            ->whereBetween('agent_account_spends.date', [$startDate, $endDate])
+            ->groupByRaw('DATE(agent_account_spends.date)')
+            ->orderBy('date_item', 'DESC')
+            ->get();
+
+        if ($isShowDomains === 'Yes') {
+
+            $domainSpends = DB::table('spending_web_master_others')
+                ->selectRaw('DATE(created_at) as date_item, SUM(spend) as domain_spend')
+                ->where('type_id', 4)
+                ->where('user_id', $userId)
+                ->when($campaignID, function ($query, $campaignID) {
+                    return $query->where('campaign_id', $campaignID);
+                })
+                ->whereBetween('created_at', [$startDateTime, $endDateTime])
+                ->groupBy('date_item')
+                ->orderByDesc('date_item')
+                ->get();
+        }
+
+        $data = collect([
+            $leadsData,
+            $spendingWebMastersData,
+
+            $wallesterAd,
+            $wallesterFeeData,
+            $wallesterRefundData,
+
+            $brocardAd,
+            $brocardFeeData,
+            $brocardRefundData,
+
+            $agentAccountSpends,
+
+            $isShowDomains === 'Yes' ? $domainSpends : null,
+
+        ])
+            ->filter()
+            ->flatten()
+            ->groupBy('date_item')
+            ->map(function ($items) {
+                return [
+                    'date_item' => $items->first()->date_item,
+                    'spend' => $items->sum('spend'),
+                    'spend_throw' => $items->sum('spend_throw'),
+                    'spend_material' => $items->sum('spend_material'),
+
+                    'leads_count' => $items->sum('leads_count'),
+                    'ftd' => $items->sum('ftd'),
+
+                    'wallester_ad' => $items->sum('wallester_ad'),
+                    'wallester_refund' => $items->sum('wallester_refund'),
+                    'wallester_fee' => $items->sum('wallester_fee'),
+
+                    'brocard_ad' => $items->sum('brocard_ad'),
+                    'brocard_refund' => $items->sum('brocard_refund'),
+                    'brocard_fee' => $items->sum('brocard_fee'),
+
+                    'agent_spend' => $items->sum('agent_spend'),
+
+                    'domain_spend' => $items->sum('domain_spend'),
+                ];
+            })
+            ->sortByDesc('date_item')
+            ->values();
+
+        $result = [];
+
+        $spendADOther = 0;
+        $spendADWallester = 0;
+        $spendADBrocard = 0;
+        $spendThrowTotal = 0;
+        $spendMaterialTotal = 0;
+        $spendAgentTotal = 0;
+        $spendDomainsTotal = 0;
+        $income = 0;
+
+        $CPL = 0;
+        $countValid = 0;
+        $FTD = 0;
+
+        foreach ($data as $item) {
+            $priceLead = 0;
+
+            $spendADOtherByDay = $item['spend'] - $item['spend_throw'];
+            $spendADWallesterByDay = $item['wallester_ad'] + $item['wallester_fee'] - $item['wallester_refund'];
+            $spendADBrocardByDay = $item['brocard_ad'] + $item['brocard_fee'] - $item['brocard_refund'];
+            $agentSpendByDay = $item['agent_spend'] ?? 0;
+            $domainSpendByDay = $item['domain_spend'] ?? 0;
+
+            $spendADByDay = $spendADOtherByDay
+                +  $domainSpendByDay
+                +  $agentSpendByDay
+                + ($spendADWallesterByDay * SpendingRepository::PERCENT_WALLESTER_AD)
+                + ($spendADBrocardByDay * SpendingRepository::PERCENT_BROCARD_AD);
+
+            $countValid += $item['leads_count'];
+            $FTD += $item['ftd'];
+
+            $spendThrowByDay = $item['spend_throw'] + $item['wallester_refund'] + $item['brocard_refund'];
+
+            $spendMaterialTotal += $item['spend_material'];
+
+            if ($item['leads_count'] != 0) {
+                $spend = $spendADByDay + $item['spend_material'];
+                $priceLead = round($spend / $item['leads_count'], 2);
+            }
+
+            $result[] = [
+                'date' => $item['date_item'],
+                'leads_count' => $item['leads_count'],
+                'price_lead' => $priceLead,
+                'spend' => round($spendADByDay, 2),
+                'spend_throw' => round($spendThrowByDay, 2),
+                'spend_material' => $item['spend_material'],
+            ];
+
+            $spendADOther += $spendADOtherByDay;
+            $spendADWallester += $spendADWallesterByDay;
+            $spendADBrocard += $spendADBrocardByDay;
+            $spendThrowTotal += $spendThrowByDay;
+            $spendAgentTotal += $agentSpendByDay;
+            $spendDomainsTotal += $domainSpendByDay;
+        }
+
+        $spendADTotal = $spendADOther + ($spendADWallester * SpendingRepository::PERCENT_WALLESTER_AD)
+            + ($spendADBrocard * SpendingRepository::PERCENT_BROCARD_AD)
+            + $spendAgentTotal;
+
+        $spendTotal = $spendADTotal + $spendMaterialTotal;
+
+        if ($isShowDomains === 'Yes') {
+            $spendTotal += $spendDomainsTotal;
+        }
+
+        if ($countValid > 0) {
+            $CPL = $spendTotal / $countValid;
+        }
+
+        $cpl = round($CPL, 2);
+
+        if ($paymentModelID == 1) {
+            $profitCampaign = $countValid * $campaign->payment - $spendTotal;
+        } else {
+            $FTDPayment = DB::table('leads')
+                ->where('leads.is_deposit', 1);
+
+            $FTDPayment = $this->spendingWebMasterScope($FTDPayment, $request, $userId);
+            $FTDPayment = $FTDPayment->sum('offers.payment');
+
+            $profitCampaign = $FTDPayment - $spendTotal;
+        }
+
+        if ($countValid > 0) {
+            $cr = round($FTD * 100 / $countValid, 2);
+        } else {
+            $cr = 0;
+        }
+
+        $cf = $this->getIncomeWebMasterByProfit($profitCampaign);
+
+        if ($paymentModelID == 1) {
+            if ($user->income_system_id == 1 || $user->income_system_id == 2) {
+                $income = $cf * $profitCampaign;
+
+                if ($user->income_system_id == 2 && $profitCampaign < 2000) {
+                    $user->bid = 0;
+                }
+            } elseif ($user->income_system_id == 3) {
+                $income = $profitCampaign * self::INCOME_PERCENTAGE;
+                $user->bid = 300;
+            } elseif ($user->income_system_id == 4) {
+                $income = $profitCampaign * self::INCOME_PERCENTAGE;
+                $user->bid = 0;
+            }
+
+            if (($campaign->name == 'RUPL' && $cr < 4) || ($campaign->name == 'RUEU' && $cr < 3)) {
+                $income *= 0.75;
+            }
+            $profitCampaign = round($profitCampaign, 2) . ' (' . $campaign->payment . ')';
+        } else {
+            $income = $profitCampaign * $cf;
+
+            $profitCampaign = round($profitCampaign, 2);
+        }
+
+        $total = [
+            'profit' => ceil($income),
+            'profit_campaign' => $profitCampaign,
+            'cpl' => $cpl,
+            'leads' => $countValid,
+            'cr' => $cr,
+            'ftd' => $FTD,
+            'spend_all' => round($spendTotal, 2),
+            'spend_ad' => round($spendADTotal, 2),
+            'spend_throw' => round($spendThrowTotal, 2),
+            'spend_material' => round($spendMaterialTotal, 2),
+            'spend_agent' => round($spendAgentTotal, 2),
+        ];
+
+        if ($isShowDomains == 'Yes') {
+            $total['domains'] = round($spendDomainsTotal, 2);
+        }
+
+        if ($user->is_team_lead) {
+            $validTL = DB::table('leads')
+                ->select(
+                    'leads.user_id as user_id',
+                    DB::raw('count(leads.id) as count_valid'),
+                    DB::raw('sum(leads.is_deposit) as ftd'),
+                )
+                ->join('lead_statuses', 'leads.status_id', '=', 'lead_statuses.id')
+                ->join('web_master_team_leads', 'leads.user_id', '=', 'web_master_team_leads.web_master_id')
+                ->where('lead_statuses.lead_status_type_id', 1)
+                ->where('web_master_team_leads.team_lead_id', $user->id)
+                ->where('leads.campaign_id', $campaignID)
+                ->when($paymentModelID, function ($query, $paymentModelID) {
+                    return $query->where('leads.payment_model_id', $paymentModelID);
+                })
+                ->when($placementID, function ($query, $placementID) {
+                    return $query->where('leads.placement_id', $placementID);
+                })
+                ->whereBetween('leads.created_at', [$startDateTime, $endDateTime])
+                ->groupBy('leads.user_id')
+                ->get();
+
+            $wallesterAd = DB::table('payments')
+                ->select('payments.user_id')
+                ->selectRaw('SUM(payments.amount) as wallester_ad')
+                ->join('web_master_team_leads', 'payments.user_id', '=', 'web_master_team_leads.web_master_id')
+                ->where('payment_service_id', 3)
+                ->where('payment_type_id', 1)
+                ->whereIn('payment_status_id', [1, 2])
+                ->where('web_master_team_leads.team_lead_id', $user->id)
+                ->where('payments.campaign_id', $campaignID)
+                ->when($placementID, function ($query, $placementID) {
+                    return $query->where('payments.placement_id', $placementID);
+                })
+                ->when($paymentModelID, function ($query, $paymentModelID) {
+                    return $query->where('payment_model_id', $paymentModelID);
+                })
+                ->whereBetween('payments.date', [$startDateTime, $endDateTime])
+                ->groupBy('user_id')
+                ->get();
+
+            $wallesterRefund = DB::table('payments')
+                ->select('payments.user_id')
+                ->selectRaw('SUM(payments.amount) as wallester_refund')
+                ->join('web_master_team_leads', 'payments.user_id', '=', 'web_master_team_leads.web_master_id')
+                ->where('payment_service_id', 3)
+                ->where('payment_type_id', 2)
+                ->whereIn('payment_status_id', [1, 2])
+                ->where('web_master_team_leads.team_lead_id', $user->id)
+                ->where('payments.campaign_id', $campaignID)
+                ->when($placementID, function ($query, $placementID) {
+                    return $query->where('payments.placement_id', $placementID);
+                })
+                ->when($paymentModelID, function ($query, $paymentModelID) {
+                    return $query->where('payment_model_id', $paymentModelID);
+                })
+                ->whereBetween('payments.date', [$startDateTime, $endDateTime])
+                ->groupBy('user_id')
+                ->get();
+
+            $wallesterFee = DB::table('payments')
+                ->select('payments.user_id')
+                ->selectRaw('SUM(payments.amount) as wallester_fee')
+                ->join('web_master_team_leads', 'payments.user_id', '=', 'web_master_team_leads.web_master_id')
+                ->where('payment_service_id', 3)
+                ->where('payment_type_id', 3)
+                ->whereIn('payment_status_id', [1, 2])
+                ->where('web_master_team_leads.team_lead_id', $user->id)
+                ->where('payments.campaign_id', $campaignID)
+                ->when($placementID, function ($query, $placementID) {
+                    return $query->where('payments.placement_id', $placementID);
+                })
+                ->when($paymentModelID, function ($query, $paymentModelID) {
+                    return $query->where('payment_model_id', $paymentModelID);
+                })
+                ->whereBetween('payments.date', [$startDateTime, $endDateTime])
+                ->groupBy('user_id')
+                ->get();
+
+            $brocardAd = DB::table('payments')
+                ->select('payments.user_id')
+                ->selectRaw('SUM(payments.amount) as brocard_ad')
+                ->join('web_master_team_leads', 'payments.user_id', '=', 'web_master_team_leads.web_master_id')
+                ->where('payment_service_id', 1)
+                ->where('payment_type_id', 1)
+                ->whereIn('payment_status_id', [1, 2])
+                ->where('web_master_team_leads.team_lead_id', $user->id)
+                ->where('payments.campaign_id', $campaignID)
+                ->when($placementID, function ($query, $placementID) {
+                    return $query->where('payments.placement_id', $placementID);
+                })
+                ->when($paymentModelID, function ($query, $paymentModelID) {
+                    return $query->where('payment_model_id', $paymentModelID);
+                })
+                ->whereBetween('payments.date', [$startDateTime, $endDateTime])
+                ->groupBy('user_id')
+                ->get();
+
+            $brocardRefund = DB::table('payments')
+                ->select('payments.user_id')
+                ->selectRaw('SUM(payments.amount) as brocard_refund')
+                ->join('web_master_team_leads', 'payments.user_id', '=', 'web_master_team_leads.web_master_id')
+                ->where('payment_service_id', 1)
+                ->where('payment_type_id', 2)
+                ->whereIn('payment_status_id', [1, 2])
+                ->where('web_master_team_leads.team_lead_id', $user->id)
+                ->where('payments.campaign_id', $campaignID)
+                ->when($placementID, function ($query, $placementID) {
+                    return $query->where('payments.placement_id', $placementID);
+                })
+                ->when($paymentModelID, function ($query, $paymentModelID) {
+                    return $query->where('payment_model_id', $paymentModelID);
+                })
+                ->whereBetween('payments.date', [$startDateTime, $endDateTime])
+                ->groupBy('user_id')
+                ->get();
+
+            $brocardFee = DB::table('payments')
+                ->select('payments.user_id')
+                ->selectRaw('SUM(payments.amount) as brocard_fee')
+                ->join('web_master_team_leads', 'payments.user_id', '=', 'web_master_team_leads.web_master_id')
+                ->where('payment_service_id', 1)
+                ->where('payment_type_id', 3)
+                ->whereIn('payment_status_id', [1, 2])
+                ->where('web_master_team_leads.team_lead_id', $user->id)
+                ->where('payments.campaign_id', $campaignID)
+                ->when($placementID, function ($query, $placementID) {
+                    return $query->where('payments.placement_id', $placementID);
+                })
+                ->when($paymentModelID, function ($query, $paymentModelID) {
+                    return $query->where('payment_model_id', $paymentModelID);
+                })
+                ->whereBetween('payments.date', [$startDateTime, $endDateTime])
+                ->groupBy('user_id')
+                ->get();
+
+            $spendingTl = DB::table('spending_web_masters')
+                ->select(
+                    'spending_web_masters.user_id',
+                    DB::raw('sum(spending_web_masters.spend) as spend_ad'),
+                    DB::raw('sum(spending_web_masters.spend_material) as spend_material'),
+                    DB::raw('sum(spending_web_masters.spend_throw) as spend_throw'),
+                )
+                ->join('web_master_team_leads', 'spending_web_masters.user_id', '=', 'web_master_team_leads.web_master_id')
+                ->where('web_master_team_leads.team_lead_id', $user->id)
+                ->where('spending_web_masters.campaign_id', $campaignID)
+                ->when($placementID, function ($query, $placementID) {
+                    return $query->where('spending_web_masters.placement_id', $placementID);
+                })
+                ->when($paymentModelID, function ($query, $paymentModelID) {
+                    return $query->where('payment_model_id', $paymentModelID);
+                })
+                ->whereBetween('spending_web_masters.date', [$startDate, $endDate])
+                ->groupBy('spending_web_masters.user_id')
+                ->get();
+
+            $spendingDomainsTLWebMasters = DB::table('spending_web_master_others')
+                ->select(
+                    'spending_web_master_others.user_id',
+                    DB::raw('SUM(spending_web_master_others.spend) as spend_domains')
+                )
+                ->join('web_master_team_leads', 'spending_web_master_others.user_id', '=', 'web_master_team_leads.web_master_id')
+                ->where('spending_web_master_others.type_id', 4)
+                ->where('web_master_team_leads.team_lead_id', $user->id)
+                ->whereBetween('spending_web_master_others.created_at', [$startDateTime, $endDateTime])
+                ->when(!is_null($campaignID), function ($query) use ($campaignID) {
+                    $query->where('spending_web_master_others.campaign_id', $campaignID);
+                })
+                ->groupBy('spending_web_master_others.user_id')
+                ->get();
+
+            $agentSpends = DB::table('agent_account_spends')
+                ->select('agent_account_spends.user_id')
+                ->selectRaw('SUM(agent_account_spends.amount_with_fee) as agent_spend')
+                ->join('agent_accounts', 'agent_account_spends.account_id', '=', 'agent_accounts.id')
+                ->join('web_master_team_leads', 'agent_account_spends.user_id', '=', 'web_master_team_leads.web_master_id')
+                ->where('web_master_team_leads.team_lead_id', $user->id)
+                ->whereBetween('agent_account_spends.date', [$startDate, $endDate])
+                ->when($campaignID, function ($query) use ($campaignID) {
+                    return $query->where('agent_account_spends.campaign_id', $campaignID);
+                })
+                ->when($placementID, function ($query) use ($placementID) {
+                    return $query->where('agent_accounts.placement_id', (array) $placementID);
+                })
+                ->when($paymentModelID, function ($query) use ($paymentModelID) {
+                    return $query->where('agent_accounts.payment_model_id', $paymentModelID);
+                })
+                ->groupBy('agent_account_spends.user_id')
+                ->get();
+
+            $collectionData = collect([
+                $validTL,
+
+                $wallesterAd,
+                $wallesterRefund,
+                $wallesterFee,
+
+                $brocardAd,
+                $brocardRefund,
+                $brocardFee,
+
+                $spendingTl,
+                $spendingDomainsTLWebMasters,
+
+                $agentSpends,
+            ])
+                ->flatten()
+                ->groupBy('user_id')
+                ->map(function ($items) {
+                    return [
+                        'user_id' => $items->first()->user_id,
+                        'count_valid' => $items->sum('count_valid'),
+                        'ftd' => $items->sum('ftd'),
+
+                        'wallester_ad' => $items->sum('wallester_ad'),
+                        'wallester_fee' => $items->sum('wallester_fee'),
+                        'wallester_refund' => $items->sum('wallester_refund'),
+
+                        'brocard_ad' => $items->sum('brocard_ad'),
+                        'brocard_fee' => $items->sum('brocard_fee'),
+                        'brocard_refund' => $items->sum('brocard_refund'),
+
+                        'spend_ad' => $items->sum('spend_ad'),
+                        'spend_material' => $items->sum('spend_material'),
+                        'spend_throw' => $items->sum('spend_throw'),
+
+                        'spend_domains' => $items->sum('spend_domains'),
+
+                        'agent_spend' => $items->sum('agent_spend'),
+                    ];
+                })
+                ->sortBy('user_id')
+                ->values();
+
+            $total['income_team_lead_webmasters'] = [];
+            $totalFTD = 0;
+            $totalValid = 0;
+
+            $totalSpendOther = 0;
+            $totalSpendMaterial = 0;
+            $totalWallesterSpend = 0;
+            $totalBrocardSpend = 0;
+            $totalAgentSpend = 0;
+
+            $totalSpendingDomains = 0;
+            $totalFTDPayment = 0;
+
+            foreach ($collectionData as $item) {
+                $webMaster = WebMaster::withTrashed()->find($item['user_id'], ['name']);
+
+                $cr = 0;
+                $totalSpendMaterial += $item['spend_material'];
+
+                $spendOther = $item['spend_ad'] - $item['spend_throw'];
+                $totalSpendOther += $spendOther;
+
+                $wallesterSpend = $item['wallester_ad'] + $item['wallester_fee'] - $item['wallester_refund'];
+                $totalWallesterSpend += $wallesterSpend;
+
+                $brocardSpend = $item['brocard_ad'] + $item['brocard_fee'] - $item['brocard_refund'];
+                $totalBrocardSpend += $brocardSpend;
+
+                $agentSpend = $item['agent_spend'] ?? 0;
+
+                $totalAgentSpend += $agentSpend;
+
+                $expenseAd = $spendOther
+                    + $agentSpend
+                    + ($wallesterSpend * SpendingRepository::PERCENT_WALLESTER_AD)
+                    + ($brocardSpend * SpendingRepository::PERCENT_BROCARD_AD);
+
+                $spendTLWebMaster = $expenseAd + $item['spend_material'];
+
+                if ($item['count_valid'] == 0 && $spendTLWebMaster == 0 && $campaign->name != 'RUEU') {
+                    continue;
+                }
+
+                if ($item['count_valid'] != 0) {
+                    $cr = $item['ftd'] * 100 / $item['count_valid'];
+                }
+
+                if ($paymentModelID == 1) {
+                    $incomeTL = $item['count_valid'] * $campaign->payment;
+
+                    if ($isShowDomains == 'Yes') {
+                        $spendTLWebMaster += $item['spend_domains'];
+                        $totalSpendingDomains += $item['spend_domains'];
+                    }
+
+                    $profitTL = $incomeTL = $incomeTL - $spendTLWebMaster;
+
+                } else {
+                    $FTDPayment = DB::table('leads')
+                        ->where('leads.is_deposit', 1);
+
+                    $FTDPayment = $this->spendingWebMasterScope($FTDPayment, $request, $item['user_id']);
+                    $incomeTL = $FTDPayment->sum('offers.payment');
+
+                    $totalFTDPayment += $incomeTL;
+
+                    $profitTL = $incomeTL = $incomeTL - $spendTLWebMaster;
+                }
+
+                $totalData = [
+                    'webmaster' => $webMaster->name,
+                    'valid' => $item['count_valid'],
+                    'profit' => round($profitTL, 2),
+                    'income' => round($incomeTL, 2),
+                    'cr' => round($cr, 2),
+                    'expense_material' => $item['spend_material'],
+                    'expense_ad' => $expenseAd,
+                    'expense_total' => $spendTLWebMaster,
+                ];
+
+                if ($isShowDomains == 'Yes') {
+                    $totalData['expense_domains'] = $item['spend_domains'];
+                } else {
+                    $totalData['expense_domains'] = 0;
+                }
+
+                $total['income_team_lead_webmasters'][] = $totalData;
+
+                $totalFTD += $item['ftd'];
+                $totalValid += $item['count_valid'];
+            }
+
+            if ($totalValid > 0) {
+                $teamCR = round($totalFTD * 100 / $totalValid, 2);
+            } else {
+                $teamCR = 0;
+            }
+
+            $totalSpending = $totalSpendOther
+                + ($totalBrocardSpend * SpendingRepository::PERCENT_BROCARD_AD)
+                + $totalWallesterSpend * SpendingRepository::PERCENT_WALLESTER_AD
+                + $totalSpendMaterial
+                + $totalSpendingDomains
+                + $totalAgentSpend;
+
+            if ($paymentModelID == 1) {
+                $totalProfit60 = $totalValid * $campaign->payment - $totalSpending;
+            } else {
+                $totalProfit60 = $totalFTDPayment - $totalSpending;
+            }
+
+            if ((($campaign->name == 'RUEU' && $teamCR < 3) || ($campaign->name == 'RUPL' && $teamCR < 4)) && $totalProfit60 > 0) {
+                $teamCF = 0.05;
+            } else {
+                $teamCF = 0.07;
+            }
+
+            $totalProfit60 = $totalProfit60 * $teamCF;
+
+            foreach ($total['income_team_lead_webmasters'] as $key => $webMaster) {
+                if ($paymentModelID == 2) {
+                    $teamCF = 0.07;
+                }
+
+                $profit = $total['income_team_lead_webmasters'][$key]['income'];
+
+                $total['income_team_lead_webmasters'][$key]['income'] = round($profit * $teamCF, 2);
+            }
+
+            $total['income_team_lead'] = round($totalProfit60, 2);
+            $total['team_cr'] = $teamCR;
+        }
+
+        return [
+            'data' => $result,
+            'total' => $total
+        ];
+    }
+
+    public function getTotalsAll(Request $request): array
+    {
+        $campaignID = $request->campaign_id;
+        $placementID = $request->placement_id;
+        $isShowDomains = $request->input('is_show_domains');
+
+        $campaign = Campaign::find($campaignID);
+
+        $dateStart = $request->date_start;
+        $dateEnd = $request->date_end;
+
+        $startDateTime = $dateStart . ' 00:00:01';
+        $endDateTime = $dateEnd . ' 23:59:59';
+
+        $expensePayments = DB::table('payments')
+            ->select('user_id',
+                DB::raw('SUM(CASE WHEN payment_service_id = 3 AND payment_type_id = 1 THEN amount ELSE 0 END) as wallester_ad'),
+                DB::raw('SUM(CASE WHEN payment_service_id = 3 AND payment_type_id = 3 THEN amount ELSE 0 END) as wallester_fee'),
+                DB::raw('SUM(CASE WHEN payment_service_id = 3 AND payment_type_id = 2 THEN amount ELSE 0 END) as wallester_refund'),
+                DB::raw('SUM(CASE WHEN payment_service_id = 1 AND payment_type_id = 1 THEN amount ELSE 0 END) as brocard_ad'),
+                DB::raw('SUM(CASE WHEN payment_service_id = 1 AND payment_type_id = 3 THEN amount ELSE 0 END) as brocard_fee'),
+                DB::raw('SUM(CASE WHEN payment_service_id = 1 AND payment_type_id = 2 THEN amount ELSE 0 END) as brocard_refund')
+            )
+            ->when($campaignID, function ($query, $campaignID) {
+                return $query->where('campaign_id', $campaignID);
+            })
+            ->when($placementID, function ($query, $placementID) {
+                return $query->whereIn('placement_id', $placementID);
+            })
+            ->whereIn('payment_model_id', [1, 2])
+            ->whereIn('payment_status_id', [1, 2])
+            ->whereBetween('date', [$startDateTime, $endDateTime])
+            ->groupBy('user_id');
+
+        $expenseAgents = DB::table('agent_account_spends')
+            ->select(
+                'agent_account_spends.user_id',
+                DB::raw('sum(amount_with_fee) as spend_agency')
+            )
+            ->leftJoin('agent_accounts', 'agent_account_spends.account_id', '=', 'agent_accounts.id')
+            ->when($campaignID, function ($query, $campaignID) {
+                return $query->where('campaign_id', $campaignID);
+            })
+            ->when($placementID, function ($query, $placementID) {
+                return $query->whereIn('placement_id', $placementID);
+            })
+            ->whereIn('agent_accounts.payment_model_id', [1, 2])
+            ->whereBetween('date', [$dateStart, $dateEnd])
+            ->groupBy('user_id');
+
+        $spendJoin = DB::table('spending_web_masters')
+            ->select(
+                'user_id',
+                DB::raw('sum(spend) as spend_ad'),
+                DB::raw('sum(spend_material) as spend_material'),
+                DB::raw('sum(spend_throw) as spend_throw'),
+            )
+            ->when($campaignID, function ($query, $campaignID) {
+                return $query->where('campaign_id', $campaignID);
+            })
+            ->when($placementID, function ($query, $placementID) {
+                return $query->whereIn('placement_id', $placementID);
+            })
+            ->whereBetween('date', [$dateStart, $dateEnd])
+            ->whereIn('payment_model_id', [1, 2])
+            ->groupBy('user_id');
+
+        $spendOtherJoin = DB::table('spending_web_master_others')
+            ->select(
+                'user_id',
+                DB::raw('sum(spend) as spend_domains')
+            )
+            ->where('type_id', 4)
+            ->when($campaignID, function ($query, $campaignID) {
+                return $query->where('campaign_id', $campaignID);
+            })
+            ->whereBetween('created_at', [$startDateTime, $endDateTime])
+            ->groupBy('user_id');
+
+        $leadsData = DB::table('leads')
+            ->select('leads.user_id',
+                DB::raw('SUM(CASE WHEN lead_statuses.lead_status_type_id = 1 THEN 1 ELSE 0 END) as count_valid'),
+                DB::raw('SUM(CASE WHEN lead_statuses.lead_status_type_id = 1 THEN offers.payment ELSE 0 END) as payment'),
+                DB::raw('SUM(CASE WHEN lead_statuses.lead_status_type_id = 1 AND leads.is_deposit = 1 THEN 1 ELSE 0 END) as ftd'),
+                DB::raw('COUNT(*) as all_leads'),
+                DB::raw('SUM(CASE WHEN leads.status_id IN (6,4) THEN 1 ELSE 0 END) as count_na'),
+                DB::raw('SUM(CASE WHEN lead_statuses.lead_status_type_id = 2 THEN 1 ELSE 0 END)
+                        - SUM(CASE WHEN leads.status_id = 13 THEN 1 ELSE 0 END) as count_trash')
+            )
+            ->leftJoin('offers', 'leads.offer_id', '=', 'offers.id')
+            ->leftJoin('lead_statuses', 'leads.status_id', '=', 'lead_statuses.id')
+            ->when($campaignID, function ($query, $campaignID) {
+                return $query->where('leads.campaign_id', $campaignID);
+            })
+            ->when($placementID, function ($query, $placementID) {
+                return $query->whereIn('leads.placement_id', $placementID);
+            })
+            ->where('offers.offer_payment_model_id', 1)
+            ->whereBetween('leads.created_at', [$startDateTime, $endDateTime])
+            ->groupBy('leads.user_id');
+
+        $tlValid = DB::table('web_master_team_leads')
+            ->select('web_master_team_leads.team_lead_id as user_id', DB::raw('COUNT(*) as tl_valid'))
+            ->join('leads', 'web_master_team_leads.web_master_id', '=', 'leads.user_id')
+            ->join('lead_statuses', 'leads.status_id', '=', 'lead_statuses.id')
+            ->where('lead_statuses.lead_status_type_id', 1)
+            ->when($campaignID, function ($query, $campaignID) {
+                return $query->where('leads.campaign_id', $campaignID);
+            })
+            ->when($placementID, function ($query, $placementID) {
+                return $query->whereIn('leads.placement_id', $placementID);
+            })
+            ->whereBetween('leads.created_at', [$startDateTime, $endDateTime])
+            ->groupBy('web_master_team_leads.team_lead_id');
+
+        $tlPayments = DB::table('payments')
+            ->select(
+                'web_master_team_leads.team_lead_id as user_id',
+                DB::raw('SUM(CASE WHEN payment_service_id = 3 AND payment_type_id = 1 THEN amount ELSE 0 END) as tl_wallester_ad'),
+                DB::raw('SUM(CASE WHEN payment_service_id = 3 AND payment_type_id = 3 THEN amount ELSE 0 END) as tl_wallester_fee'),
+                DB::raw('SUM(CASE WHEN payment_service_id = 3 AND payment_type_id = 2 THEN amount ELSE 0 END) as tl_wallester_refund'),
+                DB::raw('SUM(CASE WHEN payment_service_id = 1 AND payment_type_id = 1 THEN amount ELSE 0 END) as tl_brocard_ad'),
+                DB::raw('SUM(CASE WHEN payment_service_id = 1 AND payment_type_id = 3 THEN amount ELSE 0 END) as tl_brocard_fee'),
+                DB::raw('SUM(CASE WHEN payment_service_id = 1 AND payment_type_id = 2 THEN amount ELSE 0 END) as tl_brocard_refund')
+            )
+            ->join('web_master_team_leads','payments.user_id','=','web_master_team_leads.web_master_id')
+            ->when($campaignID, function ($query, $campaignID) {
+                return $query->where('payments.campaign_id', $campaignID);
+            })
+            ->when($placementID, function ($query, $placementID) {
+                return $query->whereIn('payments.placement_id', $placementID);
+            })
+            ->whereIn('payment_status_id', [1, 2])
+            ->where('payments.payment_model_id', 1)
+            ->whereBetween('date', [$startDateTime, $endDateTime])
+            ->groupBy('web_master_team_leads.team_lead_id');
+
+        $tlSpends = DB::table('spending_web_masters')
+            ->select(
+                'web_master_team_leads.team_lead_id as user_id',
+                DB::raw('SUM(spend) as tl_spend_ad'),
+                DB::raw('SUM(spend_material) as tl_spend_material'),
+                DB::raw('SUM(spend_throw) as tl_spend_throw')
+            )
+            ->join('web_master_team_leads', 'spending_web_masters.user_id', '=', 'web_master_team_leads.web_master_id')
+            ->where('spending_web_masters.payment_model_id', 1)
+            ->when($campaignID, function ($query, $campaignID) {
+                return $query->where('spending_web_masters.campaign_id', $campaignID);
+            })
+            ->when($placementID, function ($query, $placementID) {
+                return $query->whereIn('spending_web_masters.placement_id', $placementID);
+            })
+            ->whereBetween('spending_web_masters.date', [$dateStart, $dateEnd])
+            ->groupBy('web_master_team_leads.team_lead_id');
+
+        $tlDomains = DB::table('spending_web_master_others')
+            ->select('web_master_team_leads.team_lead_id as user_id', DB::raw('SUM(spend) as tl_spend_domains'))
+            ->join('web_master_team_leads','spending_web_master_others.user_id','=','web_master_team_leads.web_master_id')
+            ->where('spending_web_master_others.type_id', 4)
+            ->whereBetween('spending_web_master_others.created_at', [$startDateTime, $endDateTime])
+            ->groupBy('web_master_team_leads.team_lead_id');
+
+        $items = DB::table('users')
+            ->select(
+                'users.id',
+                'users.is_team_lead',
+                'users.name',
+                'users.bid',
+                'users.income_system_id',
+
+                'expense_payments.wallester_ad',
+                'expense_payments.wallester_fee',
+                'expense_payments.wallester_refund',
+
+                'expense_payments.brocard_ad',
+                'expense_payments.brocard_fee',
+                'expense_payments.brocard_refund',
+
+                'spend_agency_data.spend_agency',
+
+                'spend_data.spend_ad',
+                'spend_data.spend_material',
+                'spend_data.spend_throw',
+
+                'spend_domains_data.spend_domains as spend_domains',
+
+                'leads_data.count_valid',
+                'leads_data.payment',
+                'leads_data.ftd',
+                'leads_data.all_leads',
+                'leads_data.count_na',
+                'leads_data.count_trash',
+
+                'tl_valid.tl_valid',
+
+                'tl_payments.tl_wallester_ad',
+                'tl_payments.tl_wallester_fee',
+                'tl_payments.tl_wallester_refund',
+
+                'tl_payments.tl_brocard_ad',
+                'tl_payments.tl_brocard_fee',
+                'tl_payments.tl_brocard_refund',
+
+                'tl_spends.tl_spend_ad',
+                'tl_spends.tl_spend_material',
+                'tl_spends.tl_spend_throw',
+
+                'tl_domains.tl_spend_domains'
+            )
+            ->leftJoinSub($expensePayments, 'expense_payments', function ($join) {
+                $join->on('users.id', '=', 'expense_payments.user_id');
+            })
+            ->leftJoinSub($expenseAgents, 'spend_agency_data', function ($join) {
+                $join->on('users.id', '=', 'spend_agency_data.user_id');
+            })
+            ->leftJoinSub($spendJoin, 'spend_data', function ($join) {
+                $join->on('users.id', '=', 'spend_data.user_id');
+            })
+            ->leftJoinSub($spendOtherJoin, 'spend_domains_data', function ($join) {
+                $join->on('users.id', '=', 'spend_domains_data.user_id');
+            })
+            ->leftJoinSub($leadsData, 'leads_data', function ($join) {
+                $join->on('users.id', '=', 'leads_data.user_id');
+            })
+            ->leftJoinSub($tlValid, 'tl_valid', function ($join) {
+                $join->on('users.id', '=', 'tl_valid.user_id');
+            })
+            ->leftJoinSub($tlPayments, 'tl_payments', function ($join) {
+                $join->on('users.id', '=', 'tl_payments.user_id');
+            })
+            ->leftJoinSub($tlSpends, 'tl_spends', function ($join) {
+                $join->on('users.id', '=', 'tl_spends.user_id');
+            })
+            ->leftJoinSub($tlDomains, 'tl_domains', function ($join) {
+                $join->on('users.id', '=', 'tl_domains.user_id');
+            })
+            ->where('users.role_id', 3)
+            ->where('users.web_team_id', 1)
+            ->whereNull('users.deleted_at')
+            ->orderBy('users.name')
+            ->get();
+
+        $formatData = [];
+
+        $total = [
+            'profit' => 0,
+            'count_valid' => 0,
+            'spend_total' => 0,
+            'spend_a_d' => 0,
+            'spend_material' => 0,
+            'spend_domain' => 0,
+            'spend_throw' => 0,
+            'income' => 0,
+            'ftd' => 0,
+            'cr' => 0,
+            'cpl' => 0,
+        ];
+
+        foreach ($items as $item) {
+            if (
+                (is_null($item->count_valid) || $item->count_valid == 0) &&
+                (is_null($item->spend_material) || $item->spend_material <= 0) &&
+                (is_null($item->spend_ad) || $item->spend_ad <= 0) &&
+                (is_null($item->spend_domains) || $item->spend_domains <= 0) &&
+                (is_null($item->wallester_ad) || $item->wallester_ad <= 0) &&
+                (is_null($item->brocard_ad) || $item->brocard_ad <= 0) &&
+                $item->is_team_lead == 0
+            ) {
+                continue;
+            }
+
+            $cpl = 0;
+            $cplAD = 0;
+            $cr = 0;
+            $income = 0;
+            $naPercent = 0;
+            $trashPercent = 0;
+
+            $spendAdOther = $item->spend_ad - $item->spend_throw + $item->spend_agency;
+            $spendAdWallester = ($item->wallester_ad + $item->wallester_fee - $item->wallester_refund) * SpendingRepository::PERCENT_WALLESTER_AD;
+            $spendAdBrocard = ($item->brocard_ad + $item->brocard_fee - $item->brocard_refund) * SpendingRepository::PERCENT_BROCARD_AD;
+
+            $spendAdAll = $spendAdOther + $spendAdBrocard + $spendAdWallester;
+
+            $spendTotal = $spendAdAll + $item->spend_material + ($isShowDomains == 'Yes' ? $item->spend_domains : 0);
+
+            $payment = $item->payment;
+
+            $profit = $payment - $spendTotal;
+            $profit60 = $item->count_valid * $campaign->payment - $spendTotal;
+
+            if ($item->count_valid > 0) {
+
+                if ($campaignID == 6) {
+                    $cpl = $spendTotal / $item->count_valid;
+                    $cplAD = $spendAdAll / $item->count_valid;
+                } else {
+                    $cpl = $spendTotal / $item->count_valid;
+                    $cplAD = $spendAdAll / $item->count_valid;
+                }
+
+                $cpl = round($cpl, 2);
+                $cplAD = round($cplAD, 2);
+
+                $cr = $item->ftd * 100 / $item->count_valid;
+
+                $naPercent = $item->count_na * 100 / $item->count_valid;
+
+                $cf = $this->getIncomeWebMasterByProfit($profit60);
+
+                // system new
+                if ($item->income_system_id == 1 || $item->income_system_id == 2) {
+                    $income = $cf * $profit60;
+
+                    if ($item->income_system_id == 2 && $profit60 < 2000) {
+                        $item->bid = 0;
+                    }
+                } elseif ($item->income_system_id == 3) {
+                    $income = $profit60 * self::INCOME_PERCENTAGE;
+                    $item->bid = 300;
+                } elseif ($item->income_system_id == 4) {
+                    $income = $profit60 * self::INCOME_PERCENTAGE;
+                    $item->bid = 0;
+                }
+
+                if (($campaign->name == 'RUPL' && $cr < 4) || ($campaign->name == 'RUEU' && $cr < 3)) {
+                    $income *= 0.75;
+                }
+            }
+
+            if ($item->all_leads > 0) {
+                $trashPercent = $item->count_trash * 100 / $item->all_leads;
+            }
+
+            $ROI = ($spendTotal != 0) ? round($profit / $spendTotal * 100, 2) : 0;
+
+            $incomeTeamLead = '';
+            $totalIncome = $income;
+            $totalIncome += $item->bid;
+
+            if ($item->is_team_lead) {
+                $countValidTL = $item->tl_valid;
+
+                $totalSpending = ($item->tl_spend_ad - $item->tl_spend_throw)
+                    + $item->tl_spend_material
+                    + $item->tl_spend_domains
+                    + ($item->tl_wallester_ad + $item->tl_wallester_fee - $item->tl_wallester_refund)
+                    * SpendingRepository::PERCENT_WALLESTER_AD
+                    + ($item->tl_brocard_ad + $item->tl_brocard_fee - $item->tl_brocard_refund)
+                    * SpendingRepository::PERCENT_BROCARD_AD;
+
+                $totalProfit60 = $countValidTL * $campaign->payment - $totalSpending;
+
+                if ($campaign->name == 'RUEU' && $cr < 3 && $totalProfit60 > 0) {
+                    $totalProfit60 *= 0.05;
+                } else {
+                    $totalProfit60 *= 0.07;
+                }
+
+                $incomeTeamLead = ceil($totalProfit60);
+
+                $totalIncome += $incomeTeamLead;
+            }
+
+            $formatData[] = [
+                'id' => $item->id,
+                'name' => $item->name,
+                'cr' => round($cr, 2),
+                'count_valid' => $item->count_valid,
+                'cpl' => $cpl,
+                'cpl_ad' => $cplAD,
+                'profit' => round($profit, 2),
+                'spend_total' => round($spendTotal, 2),
+                'spend_a_d' => round($spendAdAll, 2),
+                'spend_material' => round($item->spend_material, 2),
+                'spend_domain' => round($item->spend_domains, 2),
+
+                'spend_main' => round($item->spend_ad, 2),
+                'spend_throw' => round($item->spend_throw, 2),
+
+                'income_total' => ceil($totalIncome),
+                'income_tl' => $incomeTeamLead,
+                'income' => ceil($income),
+                'na_percent' => round($naPercent, 2),
+                'trash_percent' => round($trashPercent, 2),
+                'roi' => $ROI,
+                'profit_campaign' => round($profit60, 2),
+                'income_bid' => $item->bid,
+            ];
+
+            $total['profit'] += $profit;
+            $total['count_valid'] += $item->count_valid;
+            $total['spend_total'] += $spendTotal;
+            $total['spend_a_d'] += $spendAdAll;
+            $total['spend_material'] += $item->spend_material;
+            $total['spend_domain'] += $isShowDomains == 'Yes' ? $item->spend_domains : 0;
+            $total['spend_throw'] += $item->spend_throw;
+            $total['income'] += $totalIncome;
+            $total['ftd'] += $item->ftd;
+        }
+
+        if ($total['count_valid'] > 0) {
+            $total['cr'] = round($total['ftd'] * 100 / $total['count_valid'], 2);
+
+            $total['cpl'] = round($total['spend_total'] / $total['count_valid'], 1);
+        }
+
+        $total['profit'] = number_format($total['profit'], 2, '.', ' ');
+        $total['spend_total'] = number_format($total['spend_total'], 2, '.', ' ');
+        $total['spend_a_d'] = number_format($total['spend_a_d'], 2, '.', ' ');
+        $total['spend_material'] = number_format($total['spend_material'], 2, '.', ' ');
+        $total['spend_domain'] = number_format($total['spend_domain'], 2, '.', ' ');
+        $total['spend_throw'] = number_format($total['spend_throw'], 2, '.', ' ');
+        $total['income'] = number_format($total['income'], 2, '.', ' ');
+
+        return [
+            'data' => $formatData,
+            'total' => $total
+        ];
+    }
+
+    public function getCPL(Request $request): array
+    {
+        $campaignID = $request->campaign_id;
+        $placementID = $request->placement_id;
+        $isShowDomains = $request->input('is_show_domains');
+
+        $campaign = Campaign::find($campaignID);
+
+        $dateStart = $request->date_start;
+        $dateEnd = $request->date_end;
+
+        $startDateTime = $dateStart . ' 00:00:01';
+        $endDateTime = $dateEnd . ' 23:59:59';
+
+        $expensePayments = DB::table('payments')
+            ->select('user_id',
+                DB::raw('SUM(CASE WHEN payment_service_id = 3 AND payment_type_id = 1 THEN amount ELSE 0 END) as wallester_ad'),
+                DB::raw('SUM(CASE WHEN payment_service_id = 3 AND payment_type_id = 3 THEN amount ELSE 0 END) as wallester_fee'),
+                DB::raw('SUM(CASE WHEN payment_service_id = 3 AND payment_type_id = 2 THEN amount ELSE 0 END) as wallester_refund'),
+                DB::raw('SUM(CASE WHEN payment_service_id = 1 AND payment_type_id = 1 THEN amount ELSE 0 END) as brocard_ad'),
+                DB::raw('SUM(CASE WHEN payment_service_id = 1 AND payment_type_id = 3 THEN amount ELSE 0 END) as brocard_fee'),
+                DB::raw('SUM(CASE WHEN payment_service_id = 1 AND payment_type_id = 2 THEN amount ELSE 0 END) as brocard_refund')
+            )
+            ->when($campaignID, function ($query, $campaignID) {
+                return $query->where('campaign_id', $campaignID);
+            })
+            ->when($placementID, function ($query, $placementID) {
+                return $query->whereIn('placement_id', $placementID);
+            })
+            ->where('payment_model_id', 1)
+            ->whereIn('payment_status_id', [1, 2])
+            ->whereBetween('date', [$startDateTime, $endDateTime])
+            ->groupBy('user_id');
+
+        $expenseAgents = DB::table('agent_account_spends')
+            ->select(
+                'agent_account_spends.user_id',
+                DB::raw('sum(amount_with_fee) as spend_agency')
+            )
+            ->leftJoin('agent_accounts', 'agent_account_spends.account_id', '=', 'agent_accounts.id')
+            ->when($campaignID, function ($query, $campaignID) {
+                return $query->where('campaign_id', $campaignID);
+            })
+            ->when($placementID, function ($query, $placementID) {
+                return $query->whereIn('placement_id', $placementID);
+            })
+            ->where('agent_accounts.payment_model_id', 1)
+            ->whereBetween('date', [$dateStart, $dateEnd])
+            ->groupBy('user_id');
+
+        $spendJoin = DB::table('spending_web_masters')
+            ->select(
+                'user_id',
+                DB::raw('sum(spend) as spend_ad'),
+                DB::raw('sum(spend_material) as spend_material'),
+                DB::raw('sum(spend_throw) as spend_throw'),
+            )
+            ->when($campaignID, function ($query, $campaignID) {
+                return $query->where('campaign_id', $campaignID);
+            })
+            ->when($placementID, function ($query, $placementID) {
+                return $query->whereIn('placement_id', $placementID);
+            })
+            ->whereBetween('date', [$dateStart, $dateEnd])
+            ->where('payment_model_id', 1)
+            ->groupBy('user_id');
+
+        $spendOtherJoin = DB::table('spending_web_master_others')
+            ->select(
+                'user_id',
+                DB::raw('sum(spend) as spend_domains')
+            )
+            ->where('type_id', 4)
+            ->when($campaignID, function ($query, $campaignID) {
+                return $query->where('campaign_id', $campaignID);
+            })
+            ->whereBetween('created_at', [$startDateTime, $endDateTime])
+            ->groupBy('user_id');
+
+        $leadsData = DB::table('leads')
+            ->select('leads.user_id',
+                DB::raw('SUM(CASE WHEN lead_statuses.lead_status_type_id = 1 THEN 1 ELSE 0 END) as count_valid'),
+                DB::raw('SUM(CASE WHEN lead_statuses.lead_status_type_id = 1 THEN offers.payment ELSE 0 END) as payment'),
+                DB::raw('SUM(CASE WHEN lead_statuses.lead_status_type_id = 1 AND leads.is_deposit = 1 THEN 1 ELSE 0 END) as ftd'),
+                DB::raw('COUNT(*) as all_leads'),
+                DB::raw('SUM(CASE WHEN leads.status_id IN (6,4) THEN 1 ELSE 0 END) as count_na'),
+                DB::raw('SUM(CASE WHEN lead_statuses.lead_status_type_id = 2 THEN 1 ELSE 0 END)
+                        - SUM(CASE WHEN leads.status_id = 13 THEN 1 ELSE 0 END) as count_trash')
+            )
+            ->leftJoin('offers', 'leads.offer_id', '=', 'offers.id')
+            ->leftJoin('lead_statuses', 'leads.status_id', '=', 'lead_statuses.id')
+            ->when($campaignID, function ($query, $campaignID) {
+                return $query->where('leads.campaign_id', $campaignID);
+            })
+            ->when($placementID, function ($query, $placementID) {
+                return $query->whereIn('leads.placement_id', $placementID);
+            })
+            ->where('offers.offer_payment_model_id', 1)
+            ->whereBetween('leads.created_at', [$startDateTime, $endDateTime])
+            ->groupBy('leads.user_id');
+
+        $tlValid = DB::table('web_master_team_leads')
+            ->select('web_master_team_leads.team_lead_id as user_id', DB::raw('COUNT(*) as tl_valid'))
+            ->join('leads', 'web_master_team_leads.web_master_id', '=', 'leads.user_id')
+            ->join('lead_statuses', 'leads.status_id', '=', 'lead_statuses.id')
+            ->where('lead_statuses.lead_status_type_id', 1)
+            ->when($campaignID, function ($query, $campaignID) {
+                return $query->where('leads.campaign_id', $campaignID);
+            })
+            ->when($placementID, function ($query, $placementID) {
+                return $query->whereIn('leads.placement_id', $placementID);
+            })
+            ->whereBetween('leads.created_at', [$startDateTime, $endDateTime])
+            ->groupBy('web_master_team_leads.team_lead_id');
+
+        $tlPayments = DB::table('payments')
+            ->select(
+                'web_master_team_leads.team_lead_id as user_id',
+                DB::raw('SUM(CASE WHEN payment_service_id = 3 AND payment_type_id = 1 THEN amount ELSE 0 END) as tl_wallester_ad'),
+                DB::raw('SUM(CASE WHEN payment_service_id = 3 AND payment_type_id = 3 THEN amount ELSE 0 END) as tl_wallester_fee'),
+                DB::raw('SUM(CASE WHEN payment_service_id = 3 AND payment_type_id = 2 THEN amount ELSE 0 END) as tl_wallester_refund'),
+                DB::raw('SUM(CASE WHEN payment_service_id = 1 AND payment_type_id = 1 THEN amount ELSE 0 END) as tl_brocard_ad'),
+                DB::raw('SUM(CASE WHEN payment_service_id = 1 AND payment_type_id = 3 THEN amount ELSE 0 END) as tl_brocard_fee'),
+                DB::raw('SUM(CASE WHEN payment_service_id = 1 AND payment_type_id = 2 THEN amount ELSE 0 END) as tl_brocard_refund')
+            )
+            ->join('web_master_team_leads','payments.user_id','=','web_master_team_leads.web_master_id')
+            ->when($campaignID, function ($query, $campaignID) {
+                return $query->where('payments.campaign_id', $campaignID);
+            })
+            ->when($placementID, function ($query, $placementID) {
+                return $query->whereIn('payments.placement_id', $placementID);
+            })
+            ->whereIn('payment_status_id', [1, 2])
+            ->where('payments.payment_model_id', 1)
+            ->whereBetween('date', [$startDateTime, $endDateTime])
+            ->groupBy('web_master_team_leads.team_lead_id');
+
+        $tlSpends = DB::table('spending_web_masters')
+            ->select(
+                'web_master_team_leads.team_lead_id as user_id',
+                DB::raw('SUM(spend) as tl_spend_ad'),
+                DB::raw('SUM(spend_material) as tl_spend_material'),
+                DB::raw('SUM(spend_throw) as tl_spend_throw')
+            )
+            ->join('web_master_team_leads', 'spending_web_masters.user_id', '=', 'web_master_team_leads.web_master_id')
+            ->where('spending_web_masters.payment_model_id', 1)
+            ->when($campaignID, function ($query, $campaignID) {
+                return $query->where('spending_web_masters.campaign_id', $campaignID);
+            })
+            ->when($placementID, function ($query, $placementID) {
+                return $query->whereIn('spending_web_masters.placement_id', $placementID);
+            })
+            ->whereBetween('spending_web_masters.date', [$dateStart, $dateEnd])
+            ->groupBy('web_master_team_leads.team_lead_id');
+
+        $tlDomains = DB::table('spending_web_master_others')
+            ->select('web_master_team_leads.team_lead_id as user_id', DB::raw('SUM(spend) as tl_spend_domains'))
+            ->join('web_master_team_leads','spending_web_master_others.user_id','=','web_master_team_leads.web_master_id')
+            ->where('spending_web_master_others.type_id', 4)
+            ->whereBetween('spending_web_master_others.created_at', [$startDateTime, $endDateTime])
+            ->groupBy('web_master_team_leads.team_lead_id');
+
+        $items = DB::table('users')
+            ->select(
+                'users.id',
+                'users.is_team_lead',
+                'users.name',
+                'users.bid',
+                'users.income_system_id',
+
+                'expense_payments.wallester_ad',
+                'expense_payments.wallester_fee',
+                'expense_payments.wallester_refund',
+
+                'expense_payments.brocard_ad',
+                'expense_payments.brocard_fee',
+                'expense_payments.brocard_refund',
+
+                'spend_agency_data.spend_agency',
+
+                'spend_data.spend_ad',
+                'spend_data.spend_material',
+                'spend_data.spend_throw',
+
+                'spend_domains_data.spend_domains as spend_domains',
+
+                'leads_data.count_valid',
+                'leads_data.payment',
+                'leads_data.ftd',
+                'leads_data.all_leads',
+                'leads_data.count_na',
+                'leads_data.count_trash',
+
+                'tl_valid.tl_valid',
+
+                'tl_payments.tl_wallester_ad',
+                'tl_payments.tl_wallester_fee',
+                'tl_payments.tl_wallester_refund',
+
+                'tl_payments.tl_brocard_ad',
+                'tl_payments.tl_brocard_fee',
+                'tl_payments.tl_brocard_refund',
+
+                'tl_spends.tl_spend_ad',
+                'tl_spends.tl_spend_material',
+                'tl_spends.tl_spend_throw',
+
+                'tl_domains.tl_spend_domains'
+            )
+            ->leftJoinSub($expensePayments, 'expense_payments', function ($join) {
+                $join->on('users.id', '=', 'expense_payments.user_id');
+            })
+            ->leftJoinSub($expenseAgents, 'spend_agency_data', function ($join) {
+                $join->on('users.id', '=', 'spend_agency_data.user_id');
+            })
+            ->leftJoinSub($spendJoin, 'spend_data', function ($join) {
+                $join->on('users.id', '=', 'spend_data.user_id');
+            })
+            ->leftJoinSub($spendOtherJoin, 'spend_domains_data', function ($join) {
+                $join->on('users.id', '=', 'spend_domains_data.user_id');
+            })
+            ->leftJoinSub($leadsData, 'leads_data', function ($join) {
+                $join->on('users.id', '=', 'leads_data.user_id');
+            })
+            ->leftJoinSub($tlValid, 'tl_valid', function ($join) {
+                $join->on('users.id', '=', 'tl_valid.user_id');
+            })
+            ->leftJoinSub($tlPayments, 'tl_payments', function ($join) {
+                $join->on('users.id', '=', 'tl_payments.user_id');
+            })
+            ->leftJoinSub($tlSpends, 'tl_spends', function ($join) {
+                $join->on('users.id', '=', 'tl_spends.user_id');
+            })
+            ->leftJoinSub($tlDomains, 'tl_domains', function ($join) {
+                $join->on('users.id', '=', 'tl_domains.user_id');
+            })
+            ->where('users.role_id', 3)
+            ->where('users.web_team_id', 1)
+            ->whereNull('users.deleted_at')
+            ->orderBy('users.name')
+            ->get();
+
+        $formatData = [];
+
+        $total = [
+            'profit' => 0,
+            'count_valid' => 0,
+            'spend_total' => 0,
+            'spend_a_d' => 0,
+            'spend_material' => 0,
+            'spend_domain' => 0,
+            'spend_throw' => 0,
+            'income' => 0,
+            'ftd' => 0,
+            'cr' => 0,
+            'cpl' => 0,
+        ];
+
+        foreach ($items as $item) {
+            if (
+                (is_null($item->count_valid) || $item->count_valid == 0) &&
+                (is_null($item->spend_material) || $item->spend_material <= 0) &&
+                (is_null($item->spend_ad) || $item->spend_ad <= 0) &&
+                (is_null($item->spend_domains) || $item->spend_domains <= 0) &&
+                (is_null($item->wallester_ad) || $item->wallester_ad <= 0) &&
+                (is_null($item->brocard_ad) || $item->brocard_ad <= 0) &&
+                $item->is_team_lead == 0
+            ) {
+                continue;
+            }
+
+            $cpl = 0;
+            $cplAD = 0;
+            $cr = 0;
+            $income = 0;
+            $naPercent = 0;
+            $trashPercent = 0;
+
+            $spendAdOther = $item->spend_ad - $item->spend_throw + $item->spend_agency;
+            $spendAdWallester = ($item->wallester_ad + $item->wallester_fee - $item->wallester_refund) * SpendingRepository::PERCENT_WALLESTER_AD;
+            $spendAdBrocard = ($item->brocard_ad + $item->brocard_fee - $item->brocard_refund) * SpendingRepository::PERCENT_BROCARD_AD;
+
+            $spendAdAll = $spendAdOther + $spendAdBrocard + $spendAdWallester;
+
+            $spendTotal = $spendAdAll + $item->spend_material + ($isShowDomains == 'Yes' ? $item->spend_domains : 0);
+
+            $payment = $item->payment;
+
+            $profit = $payment - $spendTotal;
+            $profit60 = $item->count_valid * $campaign->payment - $spendTotal;
+
+            if ($item->count_valid > 0) {
+
+                if ($campaignID == 6) {
+                    $cpl = $spendTotal / $item->count_valid;
+                    $cplAD = $spendAdAll / $item->count_valid;
+                } else {
+                    $cpl = $spendTotal / $item->count_valid;
+                    $cplAD = $spendAdAll / $item->count_valid;
+                }
+
+                $cpl = round($cpl, 2);
+                $cplAD = round($cplAD, 2);
+
+                $cr = $item->ftd * 100 / $item->count_valid;
+
+                $naPercent = $item->count_na * 100 / $item->count_valid;
+
+                $cf = $this->getIncomeWebMasterByProfit($profit60);
+
+                // system new
+                if ($item->income_system_id == 1 || $item->income_system_id == 2) {
+                    $income = $cf * $profit60;
+
+                    if ($item->income_system_id == 2 && $profit60 < 2000) {
+                        $item->bid = 0;
+                    }
+                } elseif ($item->income_system_id == 3) {
+                    $income = $profit60 * self::INCOME_PERCENTAGE;
+                    $item->bid = 300;
+                } elseif ($item->income_system_id == 4) {
+                    $income = $profit60 * self::INCOME_PERCENTAGE;
+                    $item->bid = 0;
+                }
+
+                if (($campaign->name == 'RUPL' && $cr < 4) || ($campaign->name == 'RUEU' && $cr < 3)) {
+                    $income *= 0.75;
+                }
+            }
+
+            if ($item->all_leads > 0) {
+                $trashPercent = $item->count_trash * 100 / $item->all_leads;
+            }
+
+            $ROI = ($spendTotal != 0) ? round($profit / $spendTotal * 100, 2) : 0;
+
+            $incomeTeamLead = '';
+            $totalIncome = $income;
+            $totalIncome += $item->bid;
+
+            if ($item->is_team_lead) {
+                $countValidTL = $item->tl_valid;
+
+                $totalSpending = ($item->tl_spend_ad - $item->tl_spend_throw)
+                    + $item->tl_spend_material
+                    + $item->tl_spend_domains
+                    + ($item->tl_wallester_ad + $item->tl_wallester_fee - $item->tl_wallester_refund)
+                    * SpendingRepository::PERCENT_WALLESTER_AD
+                    + ($item->tl_brocard_ad + $item->tl_brocard_fee - $item->tl_brocard_refund)
+                    * SpendingRepository::PERCENT_BROCARD_AD;
+
+                $totalProfit60 = $countValidTL * $campaign->payment - $totalSpending;
+
+                if ($campaign->name == 'RUEU' && $cr < 3 && $totalProfit60 > 0) {
+                    $totalProfit60 *= 0.05;
+                } else {
+                    $totalProfit60 *= 0.07;
+                }
+
+                $incomeTeamLead = ceil($totalProfit60);
+
+                $totalIncome += $incomeTeamLead;
+            }
+
+            $formatData[] = [
+                'id' => $item->id,
+                'name' => $item->name,
+                'cr' => round($cr, 2),
+                'count_valid' => $item->count_valid,
+                'cpl' => $cpl,
+                'cpl_ad' => $cplAD,
+                'profit' => round($profit, 2),
+                'spend_total' => round($spendTotal, 2),
+                'spend_a_d' => round($spendAdAll, 2),
+                'spend_material' => round($item->spend_material, 2),
+                'spend_domain' => round($item->spend_domains, 2),
+
+                'spend_main' => round($item->spend_ad, 2),
+                'spend_throw' => round($item->spend_throw, 2),
+
+                'income_total' => ceil($totalIncome),
+                'income_tl' => $incomeTeamLead,
+                'income' => ceil($income),
+                'na_percent' => round($naPercent, 2),
+                'trash_percent' => round($trashPercent, 2),
+                'roi' => $ROI,
+                'profit_campaign' => round($profit60, 2),
+                'income_bid' => $item->bid,
+            ];
+
+            $total['profit'] += $profit;
+            $total['count_valid'] += $item->count_valid;
+            $total['spend_total'] += $spendTotal;
+            $total['spend_a_d'] += $spendAdAll;
+            $total['spend_material'] += $item->spend_material;
+            $total['spend_domain'] += $isShowDomains == 'Yes' ? $item->spend_domains : 0;
+            $total['spend_throw'] += $item->spend_throw;
+            $total['income'] += $totalIncome;
+            $total['ftd'] += $item->ftd;
+        }
+
+        if ($total['count_valid'] > 0) {
+            $total['cr'] = round($total['ftd'] * 100 / $total['count_valid'], 2);
+
+            $total['cpl'] = round($total['spend_total'] / $total['count_valid'], 1);
+        }
+
+        $total['profit'] = number_format($total['profit'], 2, '.', ' ');
+        $total['spend_total'] = number_format($total['spend_total'], 2, '.', ' ');
+        $total['spend_a_d'] = number_format($total['spend_a_d'], 2, '.', ' ');
+        $total['spend_material'] = number_format($total['spend_material'], 2, '.', ' ');
+        $total['spend_domain'] = number_format($total['spend_domain'], 2, '.', ' ');
+        $total['spend_throw'] = number_format($total['spend_throw'], 2, '.', ' ');
+        $total['income'] = number_format($total['income'], 2, '.', ' ');
+
+        return [
+            'data' => $formatData,
+            'total' => $total
+        ];
+    }
+
+    public function getByDaysCPL(Request $request): array
+    {
+        $campaignID = $request->campaign_id;
+        $placementID = $request->placement_id;
+
+        $dateStart = $request->date_start;
+        $dateEnd = $request->date_end;
+        $userID = $request->user_id;
+
+        $startDateTime = $dateStart . ' 00:00:01';
+        $endDateTime = $dateEnd . ' 23:59:59';
+
+        $campaign = Campaign::find($campaignID);
+
+        $expensePayments = DB::table('payments')
+            ->select(
+                DB::raw('DATE(date) as date_item'),
+                DB::raw('SUM(CASE WHEN payment_service_id = 3 AND payment_type_id = 1 THEN amount ELSE 0 END) as wallester_ad'),
+                DB::raw('SUM(CASE WHEN payment_service_id = 3 AND payment_type_id = 3 THEN amount ELSE 0 END) as wallester_fee'),
+                DB::raw('SUM(CASE WHEN payment_service_id = 3 AND payment_type_id = 2 THEN amount ELSE 0 END) as wallester_refund'),
+                DB::raw('SUM(CASE WHEN payment_service_id = 1 AND payment_type_id = 1 THEN amount ELSE 0 END) as brocard_ad'),
+                DB::raw('SUM(CASE WHEN payment_service_id = 1 AND payment_type_id = 3 THEN amount ELSE 0 END) as brocard_fee'),
+                DB::raw('SUM(CASE WHEN payment_service_id = 1 AND payment_type_id = 2 THEN amount ELSE 0 END) as brocard_refund')
+            )
+            ->when($campaignID, function ($query, $campaignID) {
+                return $query->where('campaign_id', $campaignID);
+            })
+            ->when($placementID, function ($query, $placementID) {
+                return $query->whereIn('placement_id', $placementID);
+            })
+            ->where('user_id', $userID)
+            ->where('payment_model_id', 1)
+            ->whereIn('payment_status_id', [1, 2])
+            ->whereBetween('date', [$startDateTime, $endDateTime])
+            ->groupBy('date_item')
+            ->get();
+
+        $expenseAgentSpends = DB::table('agent_account_spends')
+            ->select(
+                DB::raw('date(date) as date_item'),
+                DB::raw('sum(amount_with_fee) as spend_agency')
+            )
+            ->leftJoin('agent_accounts', 'agent_account_spends.account_id', '=', 'agent_accounts.id')
+            ->when($campaignID, function ($query, $campaignID) {
+                return $query->where('agent_account_spends.campaign_id', $campaignID);
+            })
+            ->when($placementID, function ($query, $placementID) {
+                return $query->whereIn('agent_accounts.placement_id', $placementID);
+            })
+            ->where('agent_accounts.payment_model_id', 1)
+            ->where('agent_account_spends.user_id', $userID)
+            ->whereBetween('date', [$dateStart, $dateEnd])
+            ->groupBy('date_item')
+            ->get();
+
+        $spending = DB::table('spending_web_masters')
+            ->select(
+                'date as date_item',
+                DB::raw('sum(spend) as spend_ad'),
+                DB::raw('sum(spend_material) as spend_material'),
+                DB::raw('sum(spend_throw) as spend_throw'),
+            )
+            ->when($campaignID, function ($query, $campaignID) {
+                return $query->where('campaign_id', $campaignID);
+            })
+            ->when($placementID, function ($query, $placementID) {
+                return $query->whereIn('placement_id', $placementID);
+            })
+            ->whereBetween('date', [$dateStart, $dateEnd])
+            ->where('payment_model_id', 1)
+            ->where('user_id', $userID)
+            ->groupBy('date_item')
+            ->orderBy('date_item')
+            ->get();
+
+        $leads = DB::table('leads')
+            ->select(
+                DB::raw('date(leads.created_at) as date_item'),
+                DB::raw('count(leads.id) as count_leads'),
+                DB::raw('sum(leads.is_deposit = 1) as ftd'),
+                DB::raw('sum(offers.payment) as payment'),
+            )
+            ->leftJoin('lead_statuses', 'leads.status_id', '=', 'lead_statuses.id')
+            ->leftJoin('offers', 'leads.offer_id', '=', 'offers.id')
+            ->when($campaignID, function ($query, $campaignID) {
+                return $query->where('leads.campaign_id', $campaignID);
+            })
+            ->when($placementID, function ($query, $placementID) {
+                return $query->whereIn('leads.placement_id', $placementID);
+            })
+            ->whereBetween('leads.created_at', [$startDateTime, $endDateTime])
+            ->where('leads.user_id', $userID)
+            ->where('offers.offer_payment_model_id', 1)
+            ->where('lead_statuses.lead_status_type_id', 1)
+            ->groupBy('date_item')
+            ->orderBy('date_item')
+            ->get();
+
+        $collectionData = collect([
+            $expensePayments,
+            $expenseAgentSpends,
+
+            $spending,
+            $leads
+        ])
+            ->flatten()
+            ->groupBy('date_item')
+            ->map(function ($items) {
+                return [
+                    'date_item' => $items->first()->date_item,
+                    'wallester_ad' => $items->sum('wallester_ad'),
+                    'wallester_fee' => $items->sum('wallester_fee'),
+                    'wallester_refund' => $items->sum('wallester_refund'),
+
+                    'brocard_ad' => $items->sum('brocard_ad'),
+                    'brocard_fee' => $items->sum('brocard_fee'),
+                    'brocard_refund' => $items->sum('brocard_refund'),
+
+                    'spend_ad' => $items->sum('spend_ad'),
+                    'spend_material' => $items->sum('spend_material'),
+                    'spend_throw' => $items->sum('spend_throw'),
+                    'spend_agency' => $items->sum('spend_agency'),
+
+                    'count_leads' => $items->sum('count_leads'),
+                    'ftd' => $items->sum('ftd'),
+                    'payment' => $items->sum('payment'),
+                ];
+            })
+            ->sortBy('date_item')
+            ->values();
+
+        $begin = new \DateTime($dateStart);
+        $end = new \DateTime($dateEnd);
+        $end = $end->modify('+1 day');
+        $interval = new \DateInterval('P1D');
+        $dateRange = new \DatePeriod($begin, $interval, $end);
+
+        $formatData = [
+            'id' => $userID,
+            'dates' => [],
+            'profit_days' => [],
+            'cpl_days' => [],
+            'valid_days' => [],
+            'spend_total_days' => [],
+            'spend_a_d_days' => [],
+            'spend_material_days' => [],
+            'profit_campaigns_days' => [],
+            'cr_days' => [],
+        ];
+
+        foreach ($dateRange as $date) {
+            $formatData['dates'][] = $date->format("d.m");
+            $cpl = '';
+            $cr = 0;
+
+            $currentItem = null;
+            foreach ($collectionData as $key => $item) {
+                if ($item['date_item'] == $date->format("Y-m-d")) {
+                    $currentItem = $item;
+                    unset($collectionData[$key]);
+                    break;
+                }
+            }
+
+            if (is_null($currentItem)) {
+                $formatData['valid_days'][] = '';
+                $formatData['spend_a_d_days'][] = '';
+                $formatData['spend_material_days'][] = '';
+                $formatData['spend_refund'][] = '';
+                $formatData['spend_total_days'][] = '';
+                $formatData['cpl_days'][] = '';
+                $formatData['cr_days'][] = '';
+                $formatData['profit_days'][] = '';
+                $formatData['profit_campaigns_days'][] = '';
+                continue;
+            }
+
+            $spendAd = $currentItem['spend_ad'] - $currentItem['spend_throw'] + $currentItem['spend_agency'];
+
+            $totalSpending = $spendAd + $currentItem['spend_material'];
+
+            $wallesterAd = ($currentItem['wallester_ad'] + $currentItem['wallester_fee'] - $currentItem['wallester_refund']) * SpendingRepository::PERCENT_WALLESTER_AD;
+
+            $spendAd += $wallesterAd;
+            $totalSpending += $wallesterAd;
+
+            $brocardAd = ($currentItem['brocard_ad'] + $currentItem['brocard_fee'] - $currentItem['brocard_refund']) * SpendingRepository::PERCENT_BROCARD_AD;
+
+            $spendAd += $brocardAd;
+            $totalSpending += $brocardAd;
+
+            if ($currentItem['count_leads'] > 0) {
+                $cpl = round($totalSpending / $currentItem['count_leads'], 2);
+            }
+
+            if ($currentItem['count_leads'] > 0) {
+                $cr = round($currentItem['ftd'] * 100 / $currentItem['count_leads'], 2);
+            }
+
+            $profitCampaign = $currentItem['count_leads'] * $campaign->payment - $totalSpending;
+
+            $formatData['valid_days'][] = $currentItem['count_leads'];
+            $formatData['spend_a_d_days'][] = round($spendAd, 2);
+            $formatData['spend_material_days'][] = round($currentItem['spend_material'], 2);
+            $formatData['spend_total_days'][] = round($totalSpending, 2);
+            $formatData['cpl_days'][] = $cpl;
+            $formatData['cr_days'][] = $cr;
+            $formatData['profit_days'][] = round($currentItem['payment'] - $totalSpending, 2);
+            $formatData['profit_campaigns_days'][] = round($profitCampaign, 2);
+        }
+
+        return $formatData;
+    }
+
+    public function getCPA(Request $request): array
+    {
+        $campaignID = $request->campaign_id;
+        $placementID = $request->placement_id;
+        $isShowDomains = $request->is_show_domains;
+
+        $campaign = Campaign::find($campaignID);
+
+        $dateStart = $request->date_start;
+        $dateEnd = $request->date_end;
+
+        $startDateTime = $dateStart . ' 00:00:01';
+        $endDateTime = $dateEnd . ' 23:59:59';
+
+        $expensePayments = DB::table('payments')
+            ->select('user_id',
+                DB::raw('SUM(CASE WHEN payment_service_id = 3 AND payment_type_id = 1 THEN amount ELSE 0 END) as wallester_ad'),
+                DB::raw('SUM(CASE WHEN payment_service_id = 3 AND payment_type_id = 3 THEN amount ELSE 0 END) as wallester_fee'),
+                DB::raw('SUM(CASE WHEN payment_service_id = 3 AND payment_type_id = 2 THEN amount ELSE 0 END) as wallester_refund'),
+                DB::raw('SUM(CASE WHEN payment_service_id = 1 AND payment_type_id = 1 THEN amount ELSE 0 END) as brocard_ad'),
+                DB::raw('SUM(CASE WHEN payment_service_id = 1 AND payment_type_id = 3 THEN amount ELSE 0 END) as brocard_fee'),
+                DB::raw('SUM(CASE WHEN payment_service_id = 1 AND payment_type_id = 2 THEN amount ELSE 0 END) as brocard_refund')
+            )
+            ->when($campaignID, function ($query, $campaignID) {
+                return $query->where('campaign_id', $campaignID);
+            })
+            ->when($placementID, function ($query, $placementID) {
+                return $query->whereIn('placement_id', $placementID);
+            })
+            ->where('payment_model_id', 2)
+            ->whereIn('payment_status_id', [1, 2])
+            ->whereBetween('date', [$startDateTime, $endDateTime])
+            ->groupBy('user_id');
+
+        $expenseAgents = DB::table('agent_account_spends')
+            ->select(
+                'agent_account_spends.user_id',
+                DB::raw('sum(amount_with_fee) as spend_agency')
+            )
+            ->leftJoin('agent_accounts', 'agent_account_spends.account_id', '=', 'agent_accounts.id')
+            ->when($campaignID, function ($query, $campaignID) {
+                return $query->where('campaign_id', $campaignID);
+            })
+            ->when($placementID, function ($query, $placementID) {
+                return $query->whereIn('placement_id', $placementID);
+            })
+            ->where('agent_accounts.payment_model_id', 2)
+            ->whereBetween('date', [$dateStart, $dateEnd])
+            ->groupBy('agent_account_spends.user_id');
+
+        $spendJoin = DB::table('spending_web_masters')
+            ->select(
+                'user_id',
+                DB::raw('sum(spend) as spend_ad'),
+                DB::raw('sum(spend_material) as spend_material'),
+                DB::raw('sum(spend_throw) as spend_throw'),
+            )
+            ->when($campaignID, function ($query, $campaignID) {
+                return $query->where('campaign_id', $campaignID);
+            })
+            ->when($placementID, function ($query, $placementID) {
+                return $query->whereIn('placement_id', $placementID);
+            })
+            ->whereBetween('date', [$dateStart, $dateEnd])
+            ->where('payment_model_id', 2)
+            ->groupBy('user_id');
+
+        $spendOtherJoin = DB::table('spending_web_master_others')
+            ->select(
+                'user_id',
+                DB::raw('sum(spend) as spend_domains'),
+            )
+            ->whereBetween('created_at', [$startDateTime, $endDateTime])
+            ->groupBy('user_id');
+
+        $leadsData = DB::table('leads')
+            ->select(
+                'leads.user_id',
+                DB::raw('count(leads.id) as count_valid'),
+                DB::raw('sum(leads.is_deposit = 1) as ftd'),
+                DB::raw('sum(CASE WHEN leads.is_deposit = 1 THEN offers.payment ELSE 0 END) as payment'),
+                DB::raw('count(leads.id) as all_leads'),
+                DB::raw('sum(leads.status_id = 6) + sum(leads.status_id = 4) as count_na'),
+                DB::raw('sum(CASE WHEN lead_statuses.lead_status_type_id = 2 THEN 1 ELSE 0 END)
+                - sum(CASE WHEN leads.status_id = 13 THEN 1 ELSE 0 END) as count_trash')
+            )
+            ->leftJoin('offers', 'leads.offer_id', '=', 'offers.id')
+            ->leftJoin('lead_statuses', 'leads.status_id', '=', 'lead_statuses.id')
+            ->when($campaignID, function ($query, $campaignID) {
+                return $query->where('leads.campaign_id', $campaignID);
+            })
+            ->when($placementID, function ($query, $placementID) {
+                return $query->whereIn('leads.placement_id', $placementID);
+            })
+            ->where('offers.offer_payment_model_id', 2)
+            ->whereBetween('leads.created_at', [$startDateTime, $endDateTime])
+            ->where('lead_statuses.lead_status_type_id', 1)
+            ->groupBy('leads.user_id');
+
+        $tlValid = DB::table('web_master_team_leads')
+            ->select('web_master_team_leads.team_lead_id as user_id', DB::raw('COUNT(*) as tl_valid'))
+            ->join('leads', 'web_master_team_leads.web_master_id', '=', 'leads.user_id')
+            ->join('lead_statuses', 'leads.status_id', '=', 'lead_statuses.id')
+            ->where('lead_statuses.lead_status_type_id', 1)
+            ->when($campaignID, function ($query, $campaignID) {
+                return $query->where('leads.campaign_id', $campaignID);
+            })
+            ->when($placementID, function ($query, $placementID) {
+                return $query->whereIn('leads.placement_id', $placementID);
+            })
+            ->whereBetween('leads.created_at', [$startDateTime, $endDateTime])
+            ->groupBy('web_master_team_leads.team_lead_id');
+
+        $tlPayments = DB::table('payments')
+            ->select(
+                'web_master_team_leads.team_lead_id as user_id',
+                DB::raw('SUM(CASE WHEN payment_service_id = 3 AND payment_type_id = 1 THEN amount ELSE 0 END) as tl_wallester_ad'),
+                DB::raw('SUM(CASE WHEN payment_service_id = 3 AND payment_type_id = 3 THEN amount ELSE 0 END) as tl_wallester_fee'),
+                DB::raw('SUM(CASE WHEN payment_service_id = 3 AND payment_type_id = 2 THEN amount ELSE 0 END) as tl_wallester_refund'),
+                DB::raw('SUM(CASE WHEN payment_service_id = 1 AND payment_type_id = 1 THEN amount ELSE 0 END) as tl_brocard_ad'),
+                DB::raw('SUM(CASE WHEN payment_service_id = 1 AND payment_type_id = 3 THEN amount ELSE 0 END) as tl_brocard_fee'),
+                DB::raw('SUM(CASE WHEN payment_service_id = 1 AND payment_type_id = 2 THEN amount ELSE 0 END) as tl_brocard_refund')
+            )
+            ->join('web_master_team_leads','payments.user_id','=','web_master_team_leads.web_master_id')
+            ->when($campaignID, function ($query, $campaignID) {
+                return $query->where('payments.campaign_id', $campaignID);
+            })
+            ->when($placementID, function ($query, $placementID) {
+                return $query->whereIn('payments.placement_id', $placementID);
+            })
+            ->whereIn('payment_status_id', [1, 2])
+            ->where('payments.payment_model_id', 2)
+            ->whereBetween('date', [$startDateTime, $endDateTime])
+            ->groupBy('web_master_team_leads.team_lead_id');
+
+        $tlSpends = DB::table('spending_web_masters')
+            ->select(
+                'web_master_team_leads.team_lead_id as user_id',
+                DB::raw('SUM(spend) as tl_spend_ad'),
+                DB::raw('SUM(spend_material) as tl_spend_material'),
+                DB::raw('SUM(spend_throw) as tl_spend_throw')
+            )
+            ->join('web_master_team_leads', 'spending_web_masters.user_id', '=', 'web_master_team_leads.web_master_id')
+            ->where('spending_web_masters.payment_model_id', 2)
+            ->when($campaignID, function ($query, $campaignID) {
+                return $query->where('spending_web_masters.campaign_id', $campaignID);
+            })
+            ->when($placementID, function ($query, $placementID) {
+                return $query->whereIn('spending_web_masters.placement_id', $placementID);
+            })
+            ->whereBetween('spending_web_masters.date', [$dateStart, $dateEnd])
+            ->groupBy('web_master_team_leads.team_lead_id');
+
+        $tlDomains = DB::table('spending_web_master_others')
+            ->select('web_master_team_leads.team_lead_id as user_id', DB::raw('SUM(spend) as tl_spend_domains'))
+            ->join('web_master_team_leads','spending_web_master_others.user_id','=','web_master_team_leads.web_master_id')
+            ->where('spending_web_master_others.type_id', 4)
+            ->whereBetween('spending_web_master_others.created_at', [$startDateTime, $endDateTime])
+            ->groupBy('web_master_team_leads.team_lead_id');
+
+        $items = DB::table('users')
+            ->select(
+                'users.id',
+                'users.is_team_lead',
+                'users.name',
+                'users.bid',
+                'users.income_system_id',
+
+                'expense_payments.wallester_ad',
+                'expense_payments.wallester_fee',
+                'expense_payments.wallester_refund',
+
+                'expense_payments.brocard_ad',
+                'expense_payments.brocard_fee',
+                'expense_payments.brocard_refund',
+
+                'spend_data.spend_ad',
+                'spend_data.spend_material',
+                'spend_data.spend_throw',
+                'spend_agency_data.spend_agency',
+
+                'spend_domains_data.spend_domains as spend_domains',
+
+                'leads_data.count_valid',
+                'leads_data.payment',
+                'leads_data.ftd',
+                'leads_data.all_leads',
+                'leads_data.count_na',
+                'leads_data.count_trash',
+
+                'tl_valid.tl_valid',
+
+                'tl_payments.tl_wallester_ad',
+                'tl_payments.tl_wallester_fee',
+                'tl_payments.tl_wallester_refund',
+
+                'tl_payments.tl_brocard_ad',
+                'tl_payments.tl_brocard_fee',
+                'tl_payments.tl_brocard_refund',
+
+                'tl_spends.tl_spend_ad',
+                'tl_spends.tl_spend_material',
+                'tl_spends.tl_spend_throw',
+
+                'tl_domains.tl_spend_domains'
+            )
+            ->leftJoinSub($expensePayments, 'expense_payments', function ($join) {
+                $join->on('users.id', '=', 'expense_payments.user_id');
+            })
+            ->leftJoinSub($spendJoin, 'spend_data', function ($join) {
+                $join->on('users.id', '=', 'spend_data.user_id');
+            })
+            ->leftJoinSub($spendOtherJoin, 'spend_domains_data', function ($join) {
+                $join->on('users.id', '=', 'spend_domains_data.user_id');
+            })
+            ->leftJoinSub($leadsData, 'leads_data', function ($join) {
+                $join->on('users.id', '=', 'leads_data.user_id');
+            })
+            ->leftJoinSub($expenseAgents, 'spend_agency_data', function ($join) {
+                $join->on('users.id', '=', 'spend_agency_data.user_id');
+            })
+            ->leftJoinSub($tlValid, 'tl_valid', function ($join) {
+                $join->on('users.id', '=', 'tl_valid.user_id');
+            })
+            ->leftJoinSub($tlPayments, 'tl_payments', function ($join) {
+                $join->on('users.id', '=', 'tl_payments.user_id');
+            })
+            ->leftJoinSub($tlSpends, 'tl_spends', function ($join) {
+                $join->on('users.id', '=', 'tl_spends.user_id');
+            })
+            ->leftJoinSub($tlDomains, 'tl_domains', function ($join) {
+                $join->on('users.id', '=', 'tl_domains.user_id');
+            })
+            ->where('users.role_id', 3)
+            ->where('users.web_team_id', 1)
+            ->orderBy('users.name')
+            ->get();
+
+        $formatData = [];
+
+        $total = [
+            'profit' => 0,
+            'count_valid' => 0,
+            'spend_total' => 0,
+            'spend_a_d' => 0,
+            'spend_material' => 0,
+            'spend_domain' => 0,
+            'spend_throw' => 0,
+            'income' => 0,
+            'ftd' => 0,
+            'cr' => 0,
+            'cpl' => 0,
+        ];
+
+        foreach ($items as $item) {
+            if ($item->count_valid == 0 &&
+                $item->spend_material <= 0 &&
+                $item->wallester_ad <= 0 &&
+                $item->brocard_ad <= 0 &&
+                $item->spend_ad <= 0 &&
+                $item->spend_agency <= 0) {
+                continue;
+            }
+
+            $cpl = 0;
+            $cplAD = 0;
+            $cr = 0;
+            $income = 0;
+            $naPercent = 0;
+            $trashPercent = 0;
+
+            $spendAdOther = $item->spend_ad - $item->spend_throw + $item->spend_agency;
+            $spendAdWallester = ($item->wallester_ad + $item->wallester_fee - $item->wallester_refund) * SpendingRepository::PERCENT_WALLESTER_AD;
+            $spendAdBrocard = ($item->brocard_ad + $item->brocard_fee - $item->brocard_refund) * SpendingRepository::PERCENT_BROCARD_AD;
+
+            $spendAdAll = $spendAdOther + $spendAdBrocard + $spendAdWallester;
+
+            $spendTotal = $spendAdAll + $item->spend_material + ($isShowDomains == 'Yes' ? $item->spend_domains : 0);
+
+            $profit = $item->payment - $spendTotal;
+
+            if ($item->count_valid > 0) {
+                $cpl = $spendTotal / $item->count_valid;
+                $cplAD = $spendAdAll / $item->count_valid;
+
+                $cpl = round($cpl, 2);
+                $cplAD = round($cplAD, 2);
+
+                $cr = $item->ftd * 100 / $item->count_valid;
+
+                $naPercent = $item->count_na * 100 / $item->count_valid;
+
+                $cf = $this->getIncomeWebMasterByProfit($profit);
+
+                // system new
+                if ($item->income_system_id == 1 || $item->income_system_id == 2) {
+                    $income = $cf * $profit;
+
+                    if ($item->income_system_id == 2 && $profit < 2000) {
+                        $item->bid = 0;
+                    }
+                } elseif ($item->income_system_id == 3) {
+                    $income = $profit * self::INCOME_PERCENTAGE;
+                    $item->bid = 300;
+                } elseif ($item->income_system_id == 4) {
+                    $income = $profit * self::INCOME_PERCENTAGE;
+                    $item->bid = 0;
+                }
+
+                if (($campaign->name == 'RUPL' && $cr < 4) || ($campaign->name == 'RUEU' && $cr < 3)) {
+                    $income *= 0.75;
+                }
+            }
+
+            if ($item->all_leads > 0) {
+                $trashPercent = $item->count_trash * 100 / $item->all_leads;
+            }
+
+            $ROI = ($spendTotal != 0) ? round($profit / $spendTotal * 100, 2) : 0;
+
+            $incomeTeamLead = '';
+            $totalIncome = $income;
+            $totalIncome += $item->bid;
+
+            if ($item->is_team_lead) {
+                $countValidTL = $item->tl_valid;
+
+                $totalSpending = ($item->tl_spend_ad - $item->tl_spend_throw)
+                    + $item->tl_spend_material
+                    + $item->tl_spend_domains
+                    + ($item->tl_wallester_ad + $item->tl_wallester_fee - $item->tl_wallester_refund)
+                    * SpendingRepository::PERCENT_WALLESTER_AD
+                    + ($item->tl_brocard_ad + $item->tl_brocard_fee - $item->tl_brocard_refund)
+                    * SpendingRepository::PERCENT_BROCARD_AD;
+
+                $totalProfit60 = $countValidTL * $campaign->payment - $totalSpending;
+
+                if ($campaign->name == 'RUEU' && $cr < 3 && $totalProfit60 > 0) {
+                    $totalProfit60 *= 0.05;
+                } else {
+                    $totalProfit60 *= 0.07;
+                }
+
+                $incomeTeamLead = ceil($totalProfit60);
+
+                $totalIncome += $incomeTeamLead;
+            }
+
+            $formatData[] = [
+                'id' => $item->id,
+                'name' => $item->name,
+                'cr' => round($cr, 2),
+                'count_valid' => $item->count_valid,
+                'cpl' => $cpl,
+                'cpl_ad' => $cplAD,
+                'profit' => round($profit, 2),
+                'spend_total' => round($spendTotal, 2),
+                'spend_a_d' => round($spendAdAll, 2),
+                'spend_material' => round($item->spend_material, 2),
+                'spend_domain' => round($item->spend_domains, 2),
+
+                'spend_main' => round($item->spend_ad, 2),
+                'spend_throw' => round($item->spend_throw, 2),
+
+                'income_total' => ceil($totalIncome),
+                'income_tl' => $incomeTeamLead,
+                'income' => ceil($income),
+                'na_percent' => round($naPercent, 2),
+                'trash_percent' => round($trashPercent, 2),
+                'roi' => $ROI,
+                'profit_campaign' => round($profit, 2),
+                'income_bid' => $item->bid,
+            ];
+
+            $total['profit'] += $profit;
+            $total['count_valid'] += $item->count_valid;
+            $total['spend_total'] += $spendTotal;
+            $total['spend_a_d'] += $spendAdAll;
+            $total['spend_material'] += $item->spend_material;
+            $total['spend_domain'] += $isShowDomains == 'Yes' ? $item->spend_domains : 0;
+            $total['spend_throw'] += $item->spend_throw;
+            $total['income'] += $totalIncome;
+            $total['ftd'] += $item->ftd;
+        }
+
+        if ($total['count_valid'] > 0) {
+            $total['cr'] = round($total['ftd'] * 100 / $total['count_valid'], 2);
+
+            $total['cpl'] = round($total['spend_total'] / $total['count_valid'], 1);
+        }
+
+        $total['profit'] = number_format($total['profit'], 2, '.', ' ');
+        $total['spend_total'] = number_format($total['spend_total'], 2, '.', ' ');
+        $total['spend_a_d'] = number_format($total['spend_a_d'], 2, '.', ' ');
+        $total['spend_material'] = number_format($total['spend_material'], 2, '.', ' ');
+        $total['spend_domain'] = number_format($total['spend_domain'], 2, '.', ' ');
+        $total['spend_throw'] = number_format($total['spend_throw'], 2, '.', ' ');
+        $total['income'] = number_format($total['income'], 2, '.', ' ');
+
+        return [
+            'data' => $formatData,
+            'total' => $total
+        ];
+    }
+
+    public function getByDaysCPA(Request $request): array
+    {
+        $campaignID = $request->campaign_id;
+        $placementID = $request->placement_id;
+
+        $dateStart = $request->date_start;
+        $dateEnd = $request->date_end;
+        $userID = $request->user_id;
+
+        $startDateTime = $dateStart . ' 00:00:01';
+        $endDateTime = $dateEnd . ' 23:59:59';
+
+        $campaign = Campaign::find($campaignID);
+
+        $expensePayments = DB::table('payments')
+            ->select(
+                DB::raw('DATE(date) as date_item'),
+                DB::raw('SUM(CASE WHEN payment_service_id = 3 AND payment_type_id = 1 THEN amount ELSE 0 END) as wallester_ad'),
+                DB::raw('SUM(CASE WHEN payment_service_id = 3 AND payment_type_id = 3 THEN amount ELSE 0 END) as wallester_fee'),
+                DB::raw('SUM(CASE WHEN payment_service_id = 3 AND payment_type_id = 2 THEN amount ELSE 0 END) as wallester_refund'),
+                DB::raw('SUM(CASE WHEN payment_service_id = 1 AND payment_type_id = 1 THEN amount ELSE 0 END) as brocard_ad'),
+                DB::raw('SUM(CASE WHEN payment_service_id = 1 AND payment_type_id = 3 THEN amount ELSE 0 END) as brocard_fee'),
+                DB::raw('SUM(CASE WHEN payment_service_id = 1 AND payment_type_id = 2 THEN amount ELSE 0 END) as brocard_refund')
+            )
+            ->when($campaignID, function ($query, $campaignID) {
+                return $query->where('campaign_id', $campaignID);
+            })
+            ->when($placementID, function ($query, $placementID) {
+                return $query->whereIn('placement_id', $placementID);
+            })
+            ->where('user_id', $userID)
+            ->where('payment_model_id', 2)
+            ->whereIn('payment_status_id', [1, 2])
+            ->whereBetween('date', [$startDateTime, $endDateTime])
+            ->groupBy('date_item')
+            ->get();
+
+        $expenseAgentSpends = DB::table('agent_account_spends')
+            ->select(
+                DB::raw('date(date) as date_item'),
+                DB::raw('sum(amount_with_fee) as spend_agency')
+            )
+            ->leftJoin('agent_accounts', 'agent_account_spends.account_id', '=', 'agent_accounts.id')
+            ->when($campaignID, function ($query, $campaignID) {
+                return $query->where('agent_account_spends.campaign_id', $campaignID);
+            })
+            ->when($placementID, function ($query, $placementID) {
+                return $query->whereIn('agent_accounts.placement_id', $placementID);
+            })
+            ->where('agent_accounts.payment_model_id', 2)
+            ->where('agent_account_spends.user_id', $userID)
+            ->whereBetween('date', [$dateStart, $dateEnd])
+            ->groupBy('date_item')
+            ->get();
+
+        $spending = DB::table('spending_web_masters')
+            ->select(
+                'date as date_item',
+                DB::raw('sum(spend) as spend_ad'),
+                DB::raw('sum(spend_material) as spend_material'),
+                DB::raw('sum(spend_throw) as spend_throw'),
+            )
+            ->when($campaignID, function ($query, $campaignID) {
+                return $query->where('campaign_id', $campaignID);
+            })
+            ->when($placementID, function ($query, $placementID) {
+                return $query->whereIn('placement_id', $placementID);
+            })
+            ->whereBetween('date', [$dateStart, $dateEnd])
+            ->where('payment_model_id', 2)
+            ->where('user_id', $userID)
+            ->groupBy('date_item')
+            ->orderBy('date_item')
+            ->get();
+
+        $leads = DB::table('leads')
+            ->select(
+                DB::raw('date(leads.created_at) as date_item'),
+                DB::raw('count(leads.id) as count_leads'),
+                DB::raw('sum(leads.is_deposit = 1) as ftd'),
+                DB::raw('sum(offers.payment) as payment'),
+            )
+            ->leftJoin('lead_statuses', 'leads.status_id', '=', 'lead_statuses.id')
+            ->leftJoin('offers', 'leads.offer_id', '=', 'offers.id')
+            ->when($campaignID, function ($query, $campaignID) {
+                return $query->where('leads.campaign_id', $campaignID);
+            })
+            ->when($placementID, function ($query, $placementID) {
+                return $query->whereIn('leads.placement_id', $placementID);
+            })
+            ->whereBetween('leads.created_at', [$startDateTime, $endDateTime])
+            ->where('leads.user_id', $userID)
+            ->where('offers.offer_payment_model_id', 2)
+            ->where('lead_statuses.lead_status_type_id', 1)
+            ->groupBy('date_item')
+            ->orderBy('date_item')
+            ->get();
+
+        $collectionData = collect([
+            $expensePayments,
+            $expenseAgentSpends,
+
+            $spending,
+            $leads
+        ])
+            ->flatten()
+            ->groupBy('date_item')
+            ->map(function ($items) {
+                return [
+                    'date_item' => $items->first()->date_item,
+                    'wallester_ad' => $items->sum('wallester_ad'),
+                    'wallester_fee' => $items->sum('wallester_fee'),
+                    'wallester_refund' => $items->sum('wallester_refund'),
+
+                    'brocard_ad' => $items->sum('brocard_ad'),
+                    'brocard_fee' => $items->sum('brocard_fee'),
+                    'brocard_refund' => $items->sum('brocard_refund'),
+
+                    'spend_ad' => $items->sum('spend_ad'),
+                    'spend_material' => $items->sum('spend_material'),
+                    'spend_throw' => $items->sum('spend_throw'),
+                    'spend_agency' => $items->sum('spend_agency'),
+
+                    'count_leads' => $items->sum('count_leads'),
+                    'ftd' => $items->sum('ftd'),
+                    'payment' => $items->sum('payment'),
+                ];
+            })
+            ->sortBy('date_item')
+            ->values();
+
+        $begin = new \DateTime($dateStart);
+        $end = new \DateTime($dateEnd);
+        $end = $end->modify('+1 day');
+        $interval = new \DateInterval('P1D');
+        $dateRange = new \DatePeriod($begin, $interval, $end);
+
+        $formatData = [
+            'id' => $userID,
+            'dates' => [],
+            'profit_days' => [],
+            'cpl_days' => [],
+            'valid_days' => [],
+            'spend_total_days' => [],
+            'spend_a_d_days' => [],
+            'spend_material_days' => [],
+            'profit_campaigns_days' => [],
+            'cr_days' => [],
+        ];
+
+        foreach ($dateRange as $date) {
+            $formatData['dates'][] = $date->format("d.m");
+            $cpa = '';
+            $cr = 0;
+
+            $currentItem = null;
+            foreach ($collectionData as $key => $item) {
+                if ($item['date_item'] == $date->format("Y-m-d")) {
+                    $currentItem = $item;
+                    unset($collectionData[$key]);
+                    break;
+                }
+            }
+
+            if (is_null($currentItem)) {
+                $formatData['valid_days'][] = '';
+                $formatData['spend_a_d_days'][] = '';
+                $formatData['spend_material_days'][] = '';
+                $formatData['spend_refund'][] = '';
+                $formatData['spend_total_days'][] = '';
+                $formatData['cpa_days'][] = '';
+                $formatData['cr_days'][] = '';
+                $formatData['profit_days'][] = '';
+                $formatData['profit_campaigns_days'][] = '';
+                continue;
+            }
+
+            $spendAd = $currentItem['spend_ad'] - $currentItem['spend_throw'] + $currentItem['spend_agency'];
+
+            $totalSpending = $spendAd + $currentItem['spend_material'];
+
+            $wallesterAd = ($currentItem['wallester_ad'] + $currentItem['wallester_fee'] - $currentItem['wallester_refund']) * SpendingRepository::PERCENT_WALLESTER_AD;
+
+            $spendAd += $wallesterAd;
+            $totalSpending += $wallesterAd;
+
+            $brocardAd = ($currentItem['brocard_ad'] + $currentItem['brocard_fee'] - $currentItem['brocard_refund']) * SpendingRepository::PERCENT_BROCARD_AD;
+
+            $spendAd += $brocardAd;
+            $totalSpending += $brocardAd;
+
+            if ($currentItem['count_leads'] > 0) {
+                $cpa = round($totalSpending / $currentItem['count_leads'], 2);
+            }
+
+            if ($currentItem['count_leads'] > 0) {
+                $cr = round($currentItem['ftd'] * 100 / $currentItem['count_leads'], 2);
+            }
+
+            $profitCampaign = $currentItem['count_leads'] * $campaign->payment - $totalSpending;
+
+            $formatData['valid_days'][] = $currentItem['count_leads'];
+            $formatData['spend_a_d_days'][] = round($spendAd, 2);
+            $formatData['spend_material_days'][] = round($currentItem['spend_material'], 2);
+            $formatData['spend_total_days'][] = round($totalSpending, 2);
+            $formatData['cpa_days'][] = $cpa;
+            $formatData['cr_days'][] = $cr;
+            $formatData['profit_days'][] = round($currentItem['payment'] - $totalSpending, 2);
+            $formatData['profit_campaigns_days'][] = round($profitCampaign, 2);
+        }
+
+        return $formatData;
+    }
+
+    public function getCampaignTotals(Request $request)
+    {
+        $dateStart = $request->input('date_start');
+        $dateEnd = $request->input('date_end');
+
+        $startDateTime = $dateStart . ' 00:00:01';
+        $endDateTime = $dateEnd . ' 23:59:59';
+
+        $incomeCPL = DB::table('leads')
+            ->select('leads.user_id', DB::raw('SUM(campaigns.payment) as total_income'))
+            ->join('lead_statuses', 'leads.status_id', '=', 'lead_statuses.id')
+            ->join('campaigns', 'leads.campaign_id', '=', 'campaigns.id')
+            ->join('offers', 'leads.offer_id', '=', 'offers.id')
+            ->where('offers.offer_payment_model_id', 1)
+            ->where('lead_statuses.lead_status_type_id', 1)
+            ->whereBetween('leads.created_at', [$startDateTime, $endDateTime])
+            ->groupBy('leads.user_id')
+            ->pluck('total_income', 'leads.user_id');
+
+        $incomeCPA = DB::table('leads')
+            ->select('leads.user_id', DB::raw('SUM(offers.payment) as total_payment'))
+            ->leftJoin('offers', 'leads.offer_id', '=', 'offers.id')
+            ->where('offers.offer_payment_model_id', 2)
+            ->where('leads.is_deposit', 1)
+            ->whereBetween('leads.created_at', [$startDateTime, $endDateTime])
+            ->groupBy('leads.user_id')
+            ->pluck('total_payment', 'leads.user_id');
+
+        $expenseWallesterAd = DB::table('payments')
+            ->select('user_id', DB::raw('SUM(amount) as total'))
+            ->where('payment_type_id', 1)
+            ->where('payment_service_id', 3)
+            ->whereIn('payment_status_id', [1, 2])
+            ->whereBetween('date', [$startDateTime, $endDateTime])
+            ->groupBy('user_id')
+            ->pluck('total', 'user_id');
+
+        $expenseWallesterFee = DB::table('payments')
+            ->select('user_id', DB::raw('SUM(amount) as total'))
+            ->where('payment_type_id', 3)
+            ->where('payment_service_id', 3)
+            ->whereIn('payment_status_id', [1, 2])
+            ->whereBetween('date', [$startDateTime, $endDateTime])
+            ->groupBy('user_id')
+            ->pluck('total', 'user_id');
+
+        $expenseWallesterRefund = DB::table('payments')
+            ->select('user_id', DB::raw('SUM(amount) as total'))
+            ->where('payment_type_id', 2)
+            ->where('payment_service_id', 3)
+            ->whereIn('payment_status_id', [1, 2])
+            ->whereBetween('date', [$startDateTime, $endDateTime])
+            ->groupBy('user_id')
+            ->pluck('total', 'user_id');
+
+        $expenseBrocardAd = DB::table('payments')
+            ->select('user_id', DB::raw('SUM(amount) as total'))
+            ->where('payment_type_id', 1)
+            ->where('payment_service_id', 1)
+            ->whereIn('payment_status_id', [1, 2])
+            ->whereBetween('date', [$startDateTime, $endDateTime])
+            ->groupBy('user_id')
+            ->pluck('total', 'user_id');
+
+        $expenseBrocardFee = DB::table('payments')
+            ->select('user_id', DB::raw('SUM(amount) as total'))
+            ->where('payment_type_id', 3)
+            ->where('payment_service_id', 1)
+            ->whereIn('payment_status_id', [1, 2])
+            ->whereBetween('date', [$startDateTime, $endDateTime])
+            ->groupBy('user_id')
+            ->pluck('total', 'user_id');
+
+        $expenseBrocardRefund = DB::table('payments')
+            ->select('user_id', DB::raw('SUM(amount) as total'))
+            ->where('payment_type_id', 2)
+            ->where('payment_service_id', 1)
+            ->whereIn('payment_status_id', [1, 2])
+            ->whereBetween('date', [$startDateTime, $endDateTime])
+            ->groupBy('user_id')
+            ->pluck('total', 'user_id');
+
+        $expenseAgents = DB::table('agent_account_spends')
+            ->select('user_id', DB::raw('SUM(amount_with_fee) as spend_agency'))
+            ->whereBetween('date', [$dateStart, $dateEnd])
+            ->groupBy('user_id')
+            ->pluck('spend_agency', 'user_id');
+
+        $spendJoin = DB::table('spending_web_masters')
+            ->select(
+                'user_id',
+                DB::raw('SUM(spend) as spend_ad'),
+                DB::raw('SUM(spend_material) as spend_material'),
+                DB::raw('SUM(spend_throw) as spend_throw')
+            )
+            ->whereBetween('date', [$dateStart, $dateEnd])
+            ->groupBy('user_id')
+            ->get()
+            ->keyBy('user_id');
+
+        $spendOtherJoin = DB::table('spending_web_master_others')
+            ->select('user_id', DB::raw('SUM(spend) as spend_domains'))
+            ->whereBetween('created_at', [$startDateTime, $endDateTime])
+            ->groupBy('user_id')
+            ->pluck('spend_domains', 'user_id');
+
+        $users = DB::table('users')
+            ->select('id', 'name', 'is_team_lead')
+            ->where('role_id', 3)
+            ->where('web_team_id', 1)
+            ->get();
+
+        $aggregatedData = collect($users)->map(function ($user) use (
+            $spendJoin, $spendOtherJoin, $expenseWallesterAd, $expenseWallesterFee, $expenseWallesterRefund, $expenseAgents,
+            $expenseBrocardAd, $expenseBrocardFee, $expenseBrocardRefund,
+            $incomeCPL, $incomeCPA
+        ) {
+
+            $spendAd = $spendJoin[$user->id]->spend_ad ?? 0;
+            $spendAgent = $expenseAgents[$user->id] ?? 0;
+            $spendMaterial = $spendJoin[$user->id]->spend_material ?? 0;
+            $spendThrow = $spendJoin[$user->id]->spend_throw ?? 0;
+            $spendDomains = $spendOtherJoin[$user->id] ?? 0;
+
+            $wallesterAdExpense = $expenseWallesterAd[$user->id] ?? 0;
+            $wallesterFeeExpense = $expenseWallesterFee[$user->id] ?? 0;
+            $wallesterRefundExpense = $expenseWallesterRefund[$user->id] ?? 0;
+
+            $brocardAdExpense = $expenseBrocardAd[$user->id] ?? 0;
+            $brocardFeeExpense = $expenseBrocardFee[$user->id] ?? 0;
+            $brocardRefundExpense = $expenseBrocardRefund[$user->id] ?? 0;
+
+            $incomeCPL = $incomeCPL[$user->id] ?? 0;
+            $incomeCPA = $incomeCPA[$user->id] ?? 0;
+
+            if ($spendMaterial <= 0 && $wallesterAdExpense <= 0 && $spendAd <= 0) {
+                return null;
+            }
+
+            $spendAdOther = $spendAd - $spendThrow;
+            $spendAdWallester = ($wallesterAdExpense + $wallesterFeeExpense - $wallesterRefundExpense) * SpendingRepository::PERCENT_WALLESTER_AD;
+            $spendAdBrocard = ($brocardAdExpense + $brocardFeeExpense - $brocardRefundExpense) * SpendingRepository::PERCENT_BROCARD_AD;
+            $spendAdAll = $spendAdOther + $spendAdWallester + $spendAdBrocard + $spendAgent;
+
+            $spendTotal = $spendAdAll + $spendMaterial + $spendDomains;
+
+            $totalIncome = $incomeCPL + $incomeCPA;
+
+            $profitCampaign = $totalIncome - $spendTotal;
+
+            return [
+                'name' => $user->name,
+                'profit_campaign' => round($profitCampaign, 2),
+                'income' => round($totalIncome, 2),
+                'expense' => round($spendTotal, 2),
+            ];
+        })->filter()->values();
+
+        return $aggregatedData;
+    }
+
+    public function getCampaignTotalsForTL(Request $request)
+    {
+        $dateStart = $request->input('date_start');
+        $dateEnd = $request->input('date_end');
+
+        $startDateTime = $dateStart . ' 00:00:01';
+        $endDateTime = $dateEnd . ' 23:59:59';
+
+        $user = Auth::user();
+
+        $incomeCPL = DB::table('leads')
+            ->select('leads.user_id', DB::raw('SUM(campaigns.payment) as total_income'))
+            ->join('lead_statuses', 'leads.status_id', '=', 'lead_statuses.id')
+            ->join('campaigns', 'leads.campaign_id', '=', 'campaigns.id')
+            ->join('offers', 'leads.offer_id', '=', 'offers.id')
+            ->join('web_master_team_leads', 'leads.user_id', '=', 'web_master_team_leads.web_master_id')
+            ->where('offers.offer_payment_model_id', 1)
+            ->where('lead_statuses.lead_status_type_id', 1)
+            ->where('web_master_team_leads.team_lead_id', $user->id)
+            ->whereBetween('leads.created_at', [$startDateTime, $endDateTime])
+            ->groupBy('leads.user_id')
+            ->pluck('total_income', 'leads.user_id');
+
+        $incomeCPA = DB::table('leads')
+            ->select('leads.user_id', DB::raw('SUM(offers.payment) as total_payment'))
+            ->join('web_master_team_leads', 'leads.user_id', '=', 'web_master_team_leads.web_master_id')
+            ->leftJoin('offers', 'leads.offer_id', '=', 'offers.id')
+            ->where('offers.offer_payment_model_id', 2)
+            ->where('leads.is_deposit', 1)
+            ->where('web_master_team_leads.team_lead_id', $user->id)
+            ->whereBetween('leads.created_at', [$startDateTime, $endDateTime])
+            ->groupBy('leads.user_id')
+            ->pluck('total_payment', 'leads.user_id');
+
+        $expenseWallesterAd = DB::table('payments')
+            ->select('payments.user_id', DB::raw('SUM(payments.amount) as total'))
+            ->join('web_master_team_leads', 'payments.user_id', '=', 'web_master_team_leads.web_master_id')
+            ->where('web_master_team_leads.team_lead_id', $user->id)
+            ->where('payments.payment_type_id', 1)
+            ->where('payments.payment_service_id', 3)
+            ->whereIn('payments.payment_status_id', [1, 2])
+            ->whereBetween('payments.date', [$startDateTime, $endDateTime])
+            ->groupBy('payments.user_id')
+            ->pluck('total', 'payments.user_id');
+
+        $expenseWallesterFee = DB::table('payments')
+            ->select('payments.user_id', DB::raw('SUM(payments.amount) as total'))
+            ->join('web_master_team_leads', 'payments.user_id', '=', 'web_master_team_leads.web_master_id')
+            ->where('web_master_team_leads.team_lead_id', $user->id)
+            ->where('payments.payment_type_id', 3)
+            ->where('payments.payment_service_id', 3)
+            ->whereIn('payments.payment_status_id', [1, 2])
+            ->whereBetween('payments.date', [$startDateTime, $endDateTime])
+            ->groupBy('payments.user_id')
+            ->pluck('total', 'payments.user_id');
+
+        $expenseWallesterRefund = DB::table('payments')
+            ->select('payments.user_id', DB::raw('SUM(payments.amount) as total'))
+            ->join('web_master_team_leads', 'payments.user_id', '=', 'web_master_team_leads.web_master_id')
+            ->where('web_master_team_leads.team_lead_id', $user->id)
+            ->where('payments.payment_type_id', 2)
+            ->where('payments.payment_service_id', 3)
+            ->whereIn('payments.payment_status_id', [1, 2])
+            ->whereBetween('payments.date', [$startDateTime, $endDateTime])
+            ->groupBy('payments.user_id')
+            ->pluck('total', 'payments.user_id');
+
+        $expenseBrocardAd = DB::table('payments')
+            ->select('payments.user_id', DB::raw('SUM(payments.amount) as total'))
+            ->join('web_master_team_leads', 'payments.user_id', '=', 'web_master_team_leads.web_master_id')
+            ->where('web_master_team_leads.team_lead_id', $user->id)
+            ->where('payments.payment_type_id', 1)
+            ->where('payments.payment_service_id', 1)
+            ->whereIn('payments.payment_status_id', [1, 2])
+            ->whereBetween('payments.date', [$startDateTime, $endDateTime])
+            ->groupBy('payments.user_id')
+            ->pluck('total', 'payments.user_id');
+
+        $expenseBrocardFee = DB::table('payments')
+            ->select('payments.user_id', DB::raw('SUM(payments.amount) as total'))
+            ->join('web_master_team_leads', 'payments.user_id', '=', 'web_master_team_leads.web_master_id')
+            ->where('web_master_team_leads.team_lead_id', $user->id)
+            ->where('payments.payment_type_id', 3)
+            ->where('payments.payment_service_id', 1)
+            ->whereIn('payments.payment_status_id', [1, 2])
+            ->whereBetween('payments.date', [$startDateTime, $endDateTime])
+            ->groupBy('payments.user_id')
+            ->pluck('total', 'payments.user_id');
+
+        $expenseBrocardRefund = DB::table('payments')
+            ->select('payments.user_id', DB::raw('SUM(payments.amount) as total'))
+            ->join('web_master_team_leads', 'payments.user_id', '=', 'web_master_team_leads.web_master_id')
+            ->where('web_master_team_leads.team_lead_id', $user->id)
+            ->where('payments.payment_type_id', 2)
+            ->where('payments.payment_service_id', 1)
+            ->whereIn('payments.payment_status_id', [1, 2])
+            ->whereBetween('payments.date', [$startDateTime, $endDateTime])
+            ->groupBy('payments.user_id')
+            ->pluck('total', 'payments.user_id');
+
+        $spendJoin = DB::table('spending_web_masters')
+            ->select(
+                'spending_web_masters.user_id',
+                DB::raw('SUM(spending_web_masters.spend) as spend_ad'),
+                DB::raw('SUM(spending_web_masters.spend_material) as spend_material'),
+                DB::raw('SUM(spending_web_masters.spend_throw) as spend_throw')
+            )
+            ->join('web_master_team_leads', 'spending_web_masters.user_id', '=', 'web_master_team_leads.web_master_id')
+            ->where('web_master_team_leads.team_lead_id', $user->id)
+            ->whereBetween('spending_web_masters.date', [$dateStart, $dateEnd])
+            ->groupBy('spending_web_masters.user_id')
+            ->get()
+            ->keyBy('user_id');
+
+        $spendOtherJoin = DB::table('spending_web_master_others')
+            ->select('spending_web_master_others.user_id', DB::raw('SUM(spending_web_master_others.spend) as spend_domains'))
+            ->join('web_master_team_leads', 'spending_web_master_others.user_id', '=', 'web_master_team_leads.web_master_id')
+            ->where('web_master_team_leads.team_lead_id', $user->id)
+            ->whereBetween('spending_web_master_others.created_at', [$startDateTime, $endDateTime])
+            ->groupBy('spending_web_master_others.user_id')
+            ->pluck('spend_domains', 'spending_web_master_others.user_id');
+
+        $users = DB::table('users')
+            ->select('users.id', 'users.name')
+            ->join('web_master_team_leads', 'users.id', '=', 'web_master_team_leads.web_master_id')
+            ->where('web_master_team_leads.team_lead_id', $user->id)
+            ->where('users.role_id', 3)
+            ->where('users.web_team_id', 1)
+            ->get();
+
+        $aggregatedData = collect($users)->map(function ($user) use (
+            $spendJoin, $spendOtherJoin, $expenseWallesterAd, $expenseWallesterFee, $expenseWallesterRefund,
+            $expenseBrocardAd, $expenseBrocardFee, $expenseBrocardRefund,
+            $incomeCPL, $incomeCPA
+        ) {
+
+            $spendAd = $spendJoin[$user->id]->spend_ad ?? 0;
+            $spendMaterial = $spendJoin[$user->id]->spend_material ?? 0;
+            $spendThrow = $spendJoin[$user->id]->spend_throw ?? 0;
+            $spendDomains = $spendOtherJoin[$user->id] ?? 0;
+
+            $wallesterAdExpense = $expenseWallesterAd[$user->id] ?? 0;
+            $wallesterFeeExpense = $expenseWallesterFee[$user->id] ?? 0;
+            $wallesterRefundExpense = $expenseWallesterRefund[$user->id] ?? 0;
+
+            $brocardAdExpense = $expenseBrocardAd[$user->id] ?? 0;
+            $brocardFeeExpense = $expenseBrocardFee[$user->id] ?? 0;
+            $brocardRefundExpense = $expenseBrocardRefund[$user->id] ?? 0;
+
+            $incomeCPL = $incomeCPL[$user->id] ?? 0;
+            $incomeCPA = $incomeCPA[$user->id] ?? 0;
+
+            if ($spendMaterial <= 0 && $wallesterAdExpense <= 0 && $spendAd <= 0) {
+                return null;
+            }
+
+            $spendAdOther = $spendAd - $spendThrow;
+            $spendAdWallester = ($wallesterAdExpense + $wallesterFeeExpense - $wallesterRefundExpense) * SpendingRepository::PERCENT_WALLESTER_AD;
+            $spendAdBrocard = ($brocardAdExpense + $brocardFeeExpense - $brocardRefundExpense) * SpendingRepository::PERCENT_BROCARD_AD;
+            $spendAdAll = $spendAdOther + $spendAdWallester + $spendAdBrocard;
+
+            $spendTotal = $spendAdAll + $spendMaterial + $spendDomains;
+
+            $totalIncome = $incomeCPL + $incomeCPA;
+
+            $profitCampaign = $totalIncome - $spendTotal;
+
+            return [
+                'name' => $user->name,
+                'profit_campaign' => round($profitCampaign, 2),
+                'income' => round($totalIncome, 2),
+                'expense' => round($spendTotal, 2),
+            ];
+        })->filter()->values();
+
+        return $aggregatedData;
+    }
+
+    private function getIncomeWebMasterByProfit(float|int $profit): float|int
+    {
+        if ($profit >= 40000) {
+            $cf = 0.4;
+        } else if ($profit >= 35000) {
+            $cf = 0.35;
+        } else if ($profit >= 30000) {
+            $cf = 0.3;
+        } else if ($profit >= 25000) {
+            $cf = 0.25;
+        } else if ($profit >= 15000) {
+            $cf = 0.2;
+        } else if ($profit >= 5000) {
+            $cf = 0.15;
+        } else if ($profit > 0) {
+            $cf = 0.1;
+        } else {
+            $cf = 0;
+        }
+
+        return $cf;
+    }
+}
